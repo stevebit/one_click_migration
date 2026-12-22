@@ -102,10 +102,17 @@ def resolve_companion_file(
     raw_path: str,
     zip_member_index: dict[str, str],
     patient_id: str | None = None,
+    source_dir: str | None = None,
 ) -> str | None:
-    """Resolve companion file by normalized path, case-insensitive path, or basename."""
+    """Resolve companion file relative to patient folder first, then normalized path or basename."""
     norm = normalize_attachment_path(raw_path)
     low = norm.lower()
+    if source_dir:
+        dir_norm = normalize_attachment_path(source_dir).rstrip("/")
+        if dir_norm and dir_norm != ".":
+            rel_key = f"{dir_norm}/{norm}".lower()
+            if rel_key in zip_member_index:
+                return zip_member_index[rel_key]
     if low in zip_member_index:
         return zip_member_index[low]
     base = Path(norm).name.lower()

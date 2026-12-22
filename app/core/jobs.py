@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 from uuid import UUID
 
@@ -33,12 +34,44 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
         "cutting_over",
         "cut_over",
         "accepted",
+        "rolled_back",
     },
 }
 
 
 class IllegalStateTransitionError(ValueError):
     """Raised when a job transition violates the enforced state machine."""
+
+
+class JobAlreadyProcessingError(RuntimeError):
+    """Raised when a job is already claimed/processing by another worker or caller."""
+
+
+def job_advisory_lock_key(job_id: UUID | str) -> int:
+    """Deterministic signed 64-bit PostgreSQL advisory lock key for a migration job."""
+    digest = hashlib.sha256(f"northstar:migration_job:{job_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def try_acquire_job_lock(conn: psycopg.Connection, job_id: UUID | str) -> bool:
+    """Acquire a non-blocking session-level PostgreSQL advisory lock for job_id."""
+    key = job_advisory_lock_key(job_id)
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s) AS acquired", (key,))
+        row = cur.fetchone()
+    return bool(row and row["acquired"])
+
+
+def release_job_lock(conn: psycopg.Connection, job_id: UUID | str) -> None:
+    """Release a session-level PostgreSQL advisory lock for job_id (best-effort)."""
+    key = job_advisory_lock_key(job_id)
+    try:
+        if conn.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+            conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (key,))
+    except Exception:
+        pass
 
 
 def create_job(

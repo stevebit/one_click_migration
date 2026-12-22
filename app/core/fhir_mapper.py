@@ -6,7 +6,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -285,7 +285,8 @@ def map_patient_chart(
         din = normalize_din(med.get("din"))
         past_flag = (med.get("past_med") or "").strip().upper()
         status_raw = (med.get("status") or "").strip().lower()
-        long_term = (med.get("long_term") or "").strip().upper() == "Y"
+        long_term_raw = (med.get("long_term") or "").strip().upper()
+        long_term = long_term_raw == "Y"
         end_d = parse_partial_date(
             med.get("end_date", {}).get("full"),
             med.get("end_date", {}).get("year_month"),
@@ -297,15 +298,39 @@ def map_patient_chart(
             med.get("start_date", {}).get("year_only"),
         )
 
-        # Determine active vs past; flag ambiguous instead of guessing
+        # Determine active vs past; flag truly ambiguous cases instead of guessing
         ambiguous_status = False
         if past_flag == "Y" or status_raw in {"stopped", "completed", "inactive", "discontinued"} or (end_d and end_d.full_date):
             is_past = True
             med_status = "completed"
-        elif status_raw == "active" or long_term:
+        elif status_raw == "active" or (long_term and past_flag != "Y"):
             is_past = False
             med_status = "active"
             active_med_count += 1
+        elif long_term_raw == "N" and past_flag == "N":
+            # Short-course prescription: decide active vs completed from dates/duration if possible
+            duration_days = _parse_int(med.get("duration"))
+            if start_d and start_d.full_date and duration_days is not None and duration_days > 0:
+                if start_d.full_date + timedelta(days=duration_days) < date.today():
+                    is_past = True
+                    med_status = "completed"
+                else:
+                    is_past = False
+                    med_status = "active"
+                    active_med_count += 1
+            else:
+                is_past = False
+                med_status = "unknown"
+                ambiguous_status = True
+                bundle.warnings.append(
+                    {
+                        "category": "medications",
+                        "code": "ambiguous_medication_status",
+                        "severity": "warning",
+                        "source_path": f"{chart.source_file}/MedicationsAndTreatments[{idx}]",
+                        "raw_text": f"Short-course medication without end date/duration: {drug_name}",
+                    }
+                )
         else:
             is_past = False
             med_status = "unknown"
@@ -383,7 +408,7 @@ def map_patient_chart(
                         "dosage": (med.get("dosage") or "")[:255] or None,
                         "frequency": (med.get("frequency") or "")[:255] or None,
                         "route": (med.get("route") or "")[:100] or None,
-                        "status": "completed" if is_past else "active",
+                        "status": med_status,
                         "din": din,
                         "drug_strength": med.get("strength"),
                         "quantity": _parse_float(med.get("quantity")),
@@ -676,6 +701,11 @@ def map_patient_chart(
             )
         )
         for lidx, lab in enumerate(lab_items):
+            lcd = parse_partial_date(
+                lab.get("collection_date", {}).get("full"),
+                lab.get("collection_date", {}).get("year_month"),
+                lab.get("collection_date", {}).get("year_only"),
+            ) or cd
             num_val = _parse_float(lab.get("result"))
             if (lab.get("abnormal_flag") or "").upper() in {"H", "L", "HH", "LL", "A", "AA"}:
                 bundle.risk_score += 15
@@ -700,7 +730,7 @@ def map_patient_chart(
                         "code_value": lab.get("loinc"),
                         "code_display": lab.get("test_name"),
                         "code_text": lab.get("test_name") or "Lab Test",
-                        "effective_datetime": cd.full_date.isoformat() if cd and cd.full_date else datetime.now(timezone.utc).isoformat(),
+                        "effective_datetime": lcd.full_date.isoformat() if lcd and lcd.full_date else datetime.now(timezone.utc).isoformat(),
                         "value_quantity_value": num_val,
                         "value_quantity_unit": lab.get("unit"),
                         "value_string": None if num_val is not None else lab.get("result"),
@@ -738,7 +768,13 @@ def map_patient_chart(
                 bundle.risk_score += 10
                 bundle.risk_reasons.append("large_attachment")
         elif rpt.get("media_path"):
-            resolved = resolve_companion_file(rpt["media_path"], zip_member_index, patient_key)
+            source_dir = str(Path(chart.source_file).parent)
+            resolved = resolve_companion_file(
+                rpt["media_path"],
+                zip_member_index,
+                patient_key,
+                source_dir=source_dir if source_dir != "." else None,
+            )
             if resolved:
                 bundle.referenced_companions.add(resolved)
                 raw_bytes = companion_loader(resolved)

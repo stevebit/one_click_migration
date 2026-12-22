@@ -240,7 +240,11 @@ def normalize_vital_to_si(
     loinc_map = {
         "HR": ("8867-4", "Heart rate", "bpm"),
         "BMI": ("39156-5", "Body mass index", "kg/m2"),
+        "WAIST": ("8280-0", "Waist circumference", "cm"),
         "SPO2": ("2708-6", "Oxygen saturation", "%"),
+        "RR": ("9279-1", "Respiratory rate", "/min"),
+        "SYSTOLIC_BP": ("8480-6", "Systolic blood pressure", "mmHg"),
+        "DIASTOLIC_BP": ("8462-4", "Diastolic blood pressure", "mmHg"),
         "A1C": ("4548-4", "Hemoglobin A1c", "%"),
         "HBA1C": ("4548-4", "Hemoglobin A1c", "%"),
         "EGFR": ("33914-3", "eGFR", "mL/min/1.73m2"),

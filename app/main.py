@@ -29,7 +29,7 @@ from app.core.auth import (
 )
 from app.core.cutover_writer import PreflightError, RollbackBlockedError, execute_cutover, rollback_batch
 from app.core.encryption import FieldEncryptor
-from app.core.jobs import IllegalStateTransitionError, create_job, get_job, transition_job
+from app.core.jobs import IllegalStateTransitionError, JobAlreadyProcessingError, create_job, get_job, transition_job
 from app.core.pipeline import run_dry_run_pipeline
 from app.core.staging_wipe import WipeBlockedError, execute_staging_wipe
 from app.core.upload import (
@@ -40,7 +40,7 @@ from app.core.upload import (
     save_upload_chunk,
     store_original_file,
 )
-from app.core.validator import record_cutover_signoff, record_final_acceptance
+from app.core.validator import record_cutover_signoff, record_final_acceptance, resolve_duplicate_patient
 from app.db.session import enclave_conn, staging_conn
 
 app = FastAPI(
@@ -76,6 +76,10 @@ class SignoffRequest(BaseModel):
 
 class AISuggestionReviewRequest(BaseModel):
     decision: str  # 'approved' or 'rejected'
+
+
+class DuplicateResolutionRequest(BaseModel):
+    action: str  # 'skip_duplicate' or 'keep_separate'
 
 
 @app.get("/health")
@@ -338,6 +342,9 @@ def api_dry_run(
                     actor_role=user.role,
                     enable_ai_suggestions=enable_ai_suggestions,
                 )
+        except JobAlreadyProcessingError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409, detail="job_already_processing") from exc
         except SecurityScanError as exc:
             sconn.rollback()
             raise HTTPException(status_code=400, detail=exc.reason_code) from exc
@@ -345,6 +352,29 @@ def api_dry_run(
             sconn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     return report
+
+
+@app.post("/api/jobs/{job_id}/patients/{patient_staging_id}/resolve-duplicate")
+def api_resolve_duplicate_patient(
+    job_id: UUID,
+    patient_staging_id: UUID,
+    body: DuplicateResolutionRequest,
+    user: AuthenticatedUser = Depends(require_roles("clinic_clinician")),
+) -> dict[str, Any]:
+    with staging_conn() as conn:
+        try:
+            res = resolve_duplicate_patient(
+                conn,
+                job_id=job_id,
+                patient_staging_id=patient_staging_id,
+                action=body.action,
+                user=user,
+            )
+            conn.commit()
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return res
 
 
 @app.post("/api/jobs/{job_id}/warnings/{warning_id}/resolve")
@@ -458,6 +488,9 @@ def api_execute_cutover(
         try:
             with enclave_conn() as econn:
                 result = execute_cutover(sconn, econn, job_id=job_id, actor_id=user.id, actor_role=user.role)
+        except JobAlreadyProcessingError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409, detail="job_already_processing") from exc
         except (PreflightError, IllegalStateTransitionError, ValueError) as exc:
             sconn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc

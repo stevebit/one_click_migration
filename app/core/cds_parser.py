@@ -6,6 +6,8 @@ import hashlib
 import io
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from app.core.attachments import ExtractedMedia, extract_inline_base64_media
 from app.core.normalizer import sanitize_xml_bytes
 from app.core.upload import StorageBackend
 
+logger = logging.getLogger(__name__)
 _DTD_OR_ENTITY_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
@@ -50,6 +53,86 @@ def _find_child(elem: etree._Element, name: str) -> etree._Element | None:
     return None
 
 
+def _find_first_child(elem: etree._Element | None, *names: str) -> etree._Element | None:
+    if elem is None:
+        return None
+    wanted = set(names)
+    for child in elem:
+        if isinstance(child.tag, str) and _local(child.tag) in wanted:
+            return child
+    return None
+
+
+def _extract_name_part(parent: etree._Element | None, *names: str) -> str | None:
+    """Read a CDS name component in flat (<FirstName>Abby</FirstName>) or nested (<FirstName><Part>Abby</Part></FirstName>) form."""
+    child = _find_first_child(parent, *names)
+    if child is None:
+        return None
+    parts = [
+        (sub.text or "").strip()
+        for sub in child
+        if isinstance(sub.tag, str) and _local(sub.tag) == "Part" and (sub.text or "").strip()
+    ]
+    if parts:
+        return " ".join(parts)
+    txt = (child.text or "").strip()
+    return txt or None
+
+
+def _extract_person_name(parent: etree._Element | None) -> str | None:
+    """Extract a person name from a container holding optional <Name> with FirstName/LastName."""
+    if parent is None:
+        return None
+    found_name = _find_child(parent, "Name")
+    name_el = found_name if found_name is not None else parent
+    first = _extract_name_part(name_el, "FirstName")
+    last = _extract_name_part(name_el, "LastName")
+    parts = [p for p in (first, last) if p]
+    if parts:
+        return " ".join(parts)
+    txt = (name_el.text or "").strip()
+    return txt or None
+
+
+def _extract_postal_code(struct_el: etree._Element | None) -> str | None:
+    """Read PostalZipCode in flat text or nested <PostalCode>/<USZipCode> form."""
+    pz = _find_first_child(struct_el, "PostalZipCode")
+    if pz is None:
+        return None
+    nested = _child_text(pz, "PostalCode", "USZipCode")
+    if nested:
+        return nested
+    txt = (pz.text or "").strip()
+    return txt or None
+
+
+def _extract_yn(parent: etree._Element | None, *names: str) -> str | None:
+    """Read a CDS Y/N flag from flat text or nested <ynIndicatorsimple>."""
+    child = _find_first_child(parent, *names)
+    if child is None:
+        return None
+    for sub in child:
+        if isinstance(sub.tag, str) and _local(sub.tag).lower() in {"ynindicatorsimple", "ynindicator"}:
+            txt = (sub.text or "").strip()
+            if txt:
+                return txt
+    txt = (child.text or "").strip()
+    return txt or None
+
+
+def _extract_strength(section: etree._Element) -> str | None:
+    """Read Medication Strength from nested <Amount>/<UnitOfMeasure> or flat text."""
+    st_el = _find_child(section, "Strength")
+    if st_el is None:
+        return None
+    amount = _child_text(st_el, "Amount")
+    uom = _child_text(st_el, "UnitOfMeasure", "Unit")
+    if amount or uom:
+        return " ".join(p for p in (amount, uom) if p)
+    txt = (st_el.text or "").strip()
+    return txt or None
+
+
 def _extract_date_parts(elem: etree._Element | None) -> dict[str, str | None]:
     if elem is None:
         return {"full": None, "year_month": None, "year_only": None}
@@ -71,70 +154,98 @@ def _extract_date_parts(elem: etree._Element | None) -> dict[str, str | None]:
 KNOWN_SECTION_TAGS: dict[str, set[str]] = {
     "Demographics": {
         "UniqueVendorIdSequence", "Names", "LegalName", "NamePrefix", "FirstName",
-        "MiddleName", "LastName", "NameSuffix", "DateOfBirth", "Gender", "HealthCard",
+        "MiddleName", "LastName", "NameSuffix", "Part", "PartType", "OtherNames", "OtherName",
+        "DateOfBirth", "Gender", "HealthCard", "ChartNumber",
         "Number", "Version", "Expirydate", "ProvinceCode", "Email", "PhoneNumber",
         "phoneNumber", "areaCode", "exchange", "number", "extension", "Address",
         "Formatted", "Structured", "Line1", "Line2", "City", "CountrySubdivisionCode",
-        "PostalZipCode", "Enrolment", "EnrolmentStatus", "EnrolmentDate", "TerminationDate",
-        "TerminationReason", "PreferredLanguage", "SIN", "Deceased", "PrimaryPhysician",
+        "PostalZipCode", "PostalCode", "USZipCode",
+        "Enrolment", "EnrolmentHistory", "EnrolmentStatus", "EnrollmentStatus",
+        "EnrolmentDate", "EnrollmentDate", "TerminationDate", "TerminationReason",
+        "PreferredLanguage", "PreferredOfficialLanguage", "PreferredSpokenLanguage",
+        "SIN", "Deceased", "PrimaryPhysician", "OHIPPhysicianId", "PrimaryPhysicianCPSO",
+        "Contact", "ContactPurpose", "PurposeAsEnum", "Name",
+        "PersonStatusCode", "PersonStatusAsEnum", "NoteAboutPatient",
     },
     "AllergiesAndAdverseReactions": {
         "AllergyID", "OffendingAgentDescription", "OffendingAgentCode", "PropertyOfOffendingAgent",
         "ReactionType", "Reaction", "Severity", "StartDate", "FullDate", "YearMonth", "YearOnly",
         "RecordedDate", "Notes", "LifeStage", "StandardCodingSystem", "StandardCode", "StandardCodeDescription",
+        "ynIndicatorsimple",
     },
     "MedicationsAndTreatments": {
         "MedicationID", "DrugName", "DrugDescription", "DrugIdentificationNumber", "DIN",
-        "Strength", "Form", "Dosage", "Route", "Frequency", "Quantity", "NumberOfRefills",
-        "LongTermMedication", "PastMed", "Status", "StartDate", "EndDate", "PrescriptionWrittenDate",
-        "FullDate", "YearMonth", "YearOnly", "PrescriberName", "Notes", "Duration", "PRN",
+        "Strength", "Amount", "UnitOfMeasure", "Form", "Dosage", "Route", "Frequency",
+        "Quantity", "NumberOfRefills", "LongTermMedication", "PastMed", "PastMedications",
+        "ynIndicatorsimple", "Status", "StartDate", "EndDate", "PrescriptionWrittenDate",
+        "FullDate", "FullDateTime", "YearMonth", "YearOnly", "PrescriberName", "PrescribedBy",
+        "Name", "FirstName", "LastName", "OHIPPhysicianId",
+        "PrescriptionInstructions", "Notes", "Duration", "PRN", "TreatmentType",
     },
     "ProblemList": {
         "ProblemID", "DiagnosisCode", "StandardCodingSystem", "StandardCode",
-        "StandardCodeDescription", "ProblemDescription", "ProblemStatus", "OnsetDate",
-        "ResolutionDate", "FullDate", "YearMonth", "YearOnly", "Notes", "LifeStage",
+        "StandardCodeDescription", "ProblemDescription", "ProblemDiagnosisDescription",
+        "ProblemStatus", "OnsetDate", "ResolutionDate", "FullDate", "YearMonth", "YearOnly",
+        "Notes", "LifeStage",
     },
     "PastHealth": {
         "PastHealthID", "PastHealthProblemDescriptionOrProcedures", "Category",
-        "OnsetOrEventDate", "ResolvedDate", "FullDate", "YearMonth", "YearOnly", "Notes",
+        "DiagnosisProcedureCode", "StandardCodingSystem", "StandardCode", "StandardCodeDescription",
+        "OnsetOrEventDate", "ProcedureDate", "ResolvedDate", "FullDate", "YearMonth", "YearOnly", "Notes",
     },
     "FamilyHistory": {
         "FamilyHistoryID", "Relationship", "ProblemDiagnosisProcedureDescription",
         "StartDate", "FullDate", "YearMonth", "YearOnly", "AgeAtOnset", "Notes", "LifeStage",
+        "ResidualInfo", "DataElement", "Name", "DataType", "Content",
     },
     "RiskFactors": {
-        "RiskFactorID", "RiskFactor", "StartDate", "EndDate", "FullDate", "YearMonth", "YearOnly", "Notes",
+        "RiskFactorID", "RiskFactor", "ExposureDetails", "StartDate", "EndDate",
+        "FullDate", "YearMonth", "YearOnly", "Notes",
     },
     "Immunizations": {
-        "ImmunizationID", "ImmunizationName", "ImmunizationType", "Date", "FullDate",
-        "YearMonth", "YearOnly", "LotNumber", "ExpirationDate", "Route", "Site",
-        "Manufacturer", "RefusedFlag", "RefusalReason", "Performer", "Notes",
+        "ImmunizationID", "ImmunizationName", "ImmunizationType", "ImmunizationCode",
+        "CodingSystem", "value", "Date", "FullDate", "YearMonth", "YearOnly",
+        "LotNumber", "ExpirationDate", "Route", "Site", "Manufacturer",
+        "RefusedFlag", "ynIndicatorsimple", "RefusalReason", "Performer", "Notes",
     },
     "ClinicalNotes": {
-        "NoteID", "EventDateTime", "EnteredDateTime", "FullDate", "FullDateTime",
-        "AuthorName", "MyClinicalNotesContent", "NoteType",
+        "NoteID", "EventDateTime", "EnteredDateTime", "DateTimeNoteCreated",
+        "FullDate", "FullDateTime", "AuthorName", "ParticipatingProviders",
+        "Name", "FirstName", "LastName", "OHIPPhysicianId",
+        "MyClinicalNotesContent", "NoteType",
     },
     "LaboratoryResults": {
-        "LabID", "AccessionNumber", "LabName", "TestName", "TestNameReportedByLab",
-        "LOINC", "Result", "Unit", "ReferenceRangeLow", "ReferenceRangeHigh",
-        "ReferenceRangeText", "AbnormalFlag", "CollectionDateTime", "ResultDateTime",
-        "FullDate", "FullDateTime", "Notes", "OrderingPractitioner",
+        "LabID", "AccessionNumber", "LabName", "LaboratoryName", "TestName", "TestNameReportedByLab",
+        "LOINC", "LabTestCode", "Result", "Value", "Unit", "UnitOfMeasure",
+        "ReferenceRangeLow", "ReferenceRangeHigh", "ReferenceRangeText",
+        "AbnormalFlag", "ResultNormalAbnormalFlag", "resultNormalAbnormalFlagAsEnum",
+        "CollectionDateTime", "ResultDateTime", "FullDate", "FullDateTime", "Notes", "OrderingPractitioner",
     },
     "Reports": {
         "ReportID", "Class", "SubClass", "EventDateTime", "ReceivedDateTime",
         "FullDate", "FullDateTime", "Format", "FileExtensionAndVersion", "Content",
-        "Media", "MediaExtracted", "MediaPath", "TextContent", "SourceAuthorName", "Notes",
+        "Media", "MediaExtracted", "MediaPath", "FilePath", "TextContent",
+        "SourceAuthorName", "SourceFacility", "Notes",
     },
     "Measurements": {
         "MeasurementID", "Type", "Value", "Unit", "Date", "FullDate", "FullDateTime", "Notes",
     },
+    "CareElements": {
+        "Weight", "WeightUnit", "Height", "HeightUnit",
+        "WaistCircumference", "WaistCircumferenceUnit",
+        "BloodPressure", "SystolicBP", "DiastolicBP", "BPUnit",
+        "BMI", "Temperature", "TemperatureUnit", "HeartRate", "RespiratoryRate", "OxygenSaturation",
+        "SmokingStatus", "Status", "SmokingPacks", "PerDay",
+        "Date", "FullDate", "FullDateTime", "YearMonth", "YearOnly", "Notes",
+    },
     "Appointments": {
-        "AppointmentID", "AppointmentDate", "AppointmentTime", "Duration",
-        "AppointmentPurpose", "AppointmentStatus", "ProviderName", "Notes",
+        "AppointmentID", "AppointmentDate", "FullDate", "FullDateTime", "AppointmentTime",
+        "Duration", "AppointmentPurpose", "AppointmentStatus", "ProviderName", "Provider",
+        "Name", "FirstName", "LastName", "OHIPPhysicianId", "Notes",
     },
 }
 
-KNOWN_ATTRS = {"version", "phoneNumberType", "addressType", "ref", "sha256", "size"}
+KNOWN_ATTRS = {"version", "phoneNumberType", "addressType", "namePurpose", "ref", "sha256", "size"}
 
 
 @dataclass
@@ -160,6 +271,21 @@ class ParsedPatientChart:
     accounting: dict[str, int] = field(default_factory=dict)
 
 
+@lru_cache(maxsize=8)
+def _load_compiled_xsd(xsd_path: str) -> etree.XMLSchema | None:
+    path = Path(xsd_path)
+    if not path.exists():
+        logger.error("OntarioMD XSD file missing: %s", path.name)
+        return None
+    try:
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
+        schema_doc = etree.parse(str(path), parser)
+        return etree.XMLSchema(schema_doc)
+    except Exception as exc:
+        logger.error("Failed to compile OntarioMD XSD %s: %s", path.name, type(exc).__name__)
+        return None
+
+
 def _soft_validate_xsd(xml_bytes: bytes, cds_version: str) -> list[dict[str, Any]]:
     settings = get_settings()
     xsd_file = settings.schemas_dir / (
@@ -167,10 +293,19 @@ def _soft_validate_xsd(xml_bytes: bytes, cds_version: str) -> list[dict[str, Any
     )
     if not xsd_file.exists():
         return []
+    schema = _load_compiled_xsd(str(xsd_file.resolve()))
+    if schema is None:
+        return [
+            {
+                "category": "schema_validation",
+                "code": "xsd_validation_skipped",
+                "severity": "info",
+                "source_path": "/OmdCds",
+                "raw_text": f"XSD schema failed to compile: {xsd_file.name}",
+            }
+        ]
     try:
         parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
-        schema_doc = etree.parse(str(xsd_file), parser)
-        schema = etree.XMLSchema(schema_doc)
         doc = etree.fromstring(xml_bytes, parser)
         if not schema.validate(doc):
             return [
@@ -366,6 +501,7 @@ def parse_cds_patient_xml(
             addr_el = _find_child(section, "Address")
             struct_el = _find_child(addr_el, "Structured") if addr_el is not None else None
             enrol_el = _find_child(section, "Enrolment")
+            enrol_hist_el = _find_child(enrol_el, "EnrolmentHistory") if enrol_el is not None else None
 
             phones: dict[str, str] = {}
             for ch in section:
@@ -380,13 +516,22 @@ def parse_cds_patient_xml(
                     if pnum:
                         phones[ptype] = pnum
 
+            enrolment_status = (
+                (_child_text(enrol_el, "EnrolmentStatus", "EnrollmentStatus") if enrol_el is not None else None)
+                or (_child_text(enrol_hist_el, "EnrolmentStatus", "EnrollmentStatus") if enrol_hist_el is not None else None)
+            )
+            enrolment_date = (
+                (_child_text(enrol_el, "EnrolmentDate", "EnrollmentDate") if enrol_el is not None else None)
+                or (_child_text(enrol_hist_el, "EnrolmentDate", "EnrollmentDate") if enrol_hist_el is not None else None)
+            )
+
             chart.demographics = {
                 "vendor_patient_id": _child_text(section, "UniqueVendorIdSequence") or patient_stem,
-                "name_prefix": _child_text(legal_el, "NamePrefix") if legal_el is not None else None,
-                "given_name": _child_text(legal_el, "FirstName") if legal_el is not None else None,
-                "middle_name": _child_text(legal_el, "MiddleName") if legal_el is not None else None,
-                "family_name": _child_text(legal_el, "LastName") if legal_el is not None else None,
-                "name_suffix": _child_text(legal_el, "NameSuffix") if legal_el is not None else None,
+                "name_prefix": _extract_name_part(legal_el, "NamePrefix") or _extract_name_part(names_el, "NamePrefix"),
+                "given_name": _extract_name_part(legal_el, "FirstName") or _extract_name_part(names_el, "FirstName"),
+                "middle_name": _extract_name_part(legal_el, "MiddleName") or _extract_name_part(names_el, "MiddleName"),
+                "family_name": _extract_name_part(legal_el, "LastName") or _extract_name_part(names_el, "LastName"),
+                "name_suffix": _extract_name_part(legal_el, "NameSuffix") or _extract_name_part(names_el, "NameSuffix"),
                 "birth_date": _child_text(section, "DateOfBirth"),
                 "gender": _child_text(section, "Gender"),
                 "health_card_number": _child_text(hc_el, "Number") if hc_el is not None else None,
@@ -398,9 +543,9 @@ def parse_cds_patient_xml(
                 "address_line": _child_text(struct_el, "Line1") if struct_el is not None else (_child_text(addr_el, "Formatted") if addr_el is not None else None),
                 "address_city": _child_text(struct_el, "City") if struct_el is not None else None,
                 "address_state": _child_text(struct_el, "CountrySubdivisionCode") if struct_el is not None else None,
-                "address_postal_code": _child_text(struct_el, "PostalZipCode") if struct_el is not None else None,
-                "enrolment_status": _child_text(enrol_el, "EnrolmentStatus") if enrol_el is not None else None,
-                "enrolment_date": _child_text(enrol_el, "EnrolmentDate") if enrol_el is not None else None,
+                "address_postal_code": _extract_postal_code(struct_el),
+                "enrolment_status": enrolment_status,
+                "enrolment_date": enrolment_date,
             }
 
         elif sname == "AllergiesAndAdverseReactions":
@@ -423,21 +568,22 @@ def parse_cds_patient_xml(
                     "source_id": _child_text(section, "MedicationID"),
                     "drug_name": _child_text(section, "DrugName", "DrugDescription") or "",
                     "din": _child_text(section, "DrugIdentificationNumber", "DIN"),
-                    "strength": _child_text(section, "Strength"),
+                    "strength": _extract_strength(section),
                     "form": _child_text(section, "Form"),
                     "dosage": _child_text(section, "Dosage"),
                     "route": _child_text(section, "Route"),
                     "frequency": _child_text(section, "Frequency"),
                     "quantity": _child_text(section, "Quantity"),
                     "refills": _child_text(section, "NumberOfRefills"),
-                    "long_term": _child_text(section, "LongTermMedication"),
-                    "past_med": _child_text(section, "PastMed"),
+                    "duration": _child_text(section, "Duration"),
+                    "long_term": _extract_yn(section, "LongTermMedication"),
+                    "past_med": _extract_yn(section, "PastMed", "PastMedications"),
                     "status": _child_text(section, "Status"),
                     "start_date": _extract_date_parts(_find_child(section, "StartDate")),
                     "end_date": _extract_date_parts(_find_child(section, "EndDate")),
                     "rx_date": _extract_date_parts(_find_child(section, "PrescriptionWrittenDate")),
-                    "prescriber": _child_text(section, "PrescriberName"),
-                    "notes": _child_text(section, "Notes"),
+                    "prescriber": _child_text(section, "PrescriberName") or _extract_person_name(_find_child(section, "PrescribedBy")),
+                    "notes": _child_text(section, "Notes", "PrescriptionInstructions"),
                 }
             )
 
@@ -449,7 +595,10 @@ def parse_cds_patient_xml(
                     "code_system": _child_text(dc, "StandardCodingSystem") if dc is not None else None,
                     "code_value": _child_text(dc, "StandardCode") if dc is not None else None,
                     "code_display": _child_text(dc, "StandardCodeDescription") if dc is not None else None,
-                    "description": _child_text(section, "ProblemDescription") or (_child_text(dc, "StandardCodeDescription") if dc is not None else ""),
+                    "description": (
+                        _child_text(section, "ProblemDescription", "ProblemDiagnosisDescription")
+                        or (_child_text(dc, "StandardCodeDescription") if dc is not None else "")
+                    ),
                     "status": _child_text(section, "ProblemStatus"),
                     "onset_date": _extract_date_parts(_find_child(section, "OnsetDate")),
                     "notes": _child_text(section, "Notes"),
@@ -457,12 +606,17 @@ def parse_cds_patient_xml(
             )
 
         elif sname == "PastHealth":
+            dpc = _find_child(section, "DiagnosisProcedureCode")
+            ev_el = _find_first_child(section, "OnsetOrEventDate", "ProcedureDate")
             chart.past_health.append(
                 {
                     "source_id": _child_text(section, "PastHealthID"),
                     "description": _child_text(section, "PastHealthProblemDescriptionOrProcedures") or "",
                     "category": _child_text(section, "Category"),
-                    "event_date": _extract_date_parts(_find_child(section, "OnsetOrEventDate")),
+                    "code_system": _child_text(dpc, "StandardCodingSystem") if dpc is not None else None,
+                    "code_value": _child_text(dpc, "StandardCode") if dpc is not None else None,
+                    "code_display": _child_text(dpc, "StandardCodeDescription") if dpc is not None else None,
+                    "event_date": _extract_date_parts(ev_el),
                     "notes": _child_text(section, "Notes"),
                 }
             )
@@ -485,7 +639,7 @@ def parse_cds_patient_xml(
                     "source_id": _child_text(section, "RiskFactorID"),
                     "risk_factor": _child_text(section, "RiskFactor") or "",
                     "start_date": _extract_date_parts(_find_child(section, "StartDate")),
-                    "notes": _child_text(section, "Notes"),
+                    "notes": _child_text(section, "Notes", "ExposureDetails"),
                 }
             )
 
@@ -500,7 +654,7 @@ def parse_cds_patient_xml(
                     "route": _child_text(section, "Route"),
                     "site": _child_text(section, "Site"),
                     "manufacturer": _child_text(section, "Manufacturer"),
-                    "refused": _child_text(section, "RefusedFlag"),
+                    "refused": _extract_yn(section, "RefusedFlag"),
                     "refusal_reason": _child_text(section, "RefusalReason"),
                     "performer": _child_text(section, "Performer"),
                     "notes": _child_text(section, "Notes"),
@@ -508,30 +662,51 @@ def parse_cds_patient_xml(
             )
 
         elif sname == "ClinicalNotes":
+            ev_el = _find_first_child(section, "EventDateTime", "DateTimeNoteCreated", "EnteredDateTime")
             chart.clinical_notes.append(
                 {
                     "source_id": _child_text(section, "NoteID"),
-                    "event_date": _extract_date_parts(_find_child(section, "EventDateTime")),
-                    "author": _child_text(section, "AuthorName"),
+                    "event_date": _extract_date_parts(ev_el),
+                    "author": _child_text(section, "AuthorName") or _extract_person_name(_find_child(section, "ParticipatingProviders")),
                     "content": _child_text(section, "MyClinicalNotesContent") or "",
                     "note_type": _child_text(section, "NoteType"),
                 }
             )
 
         elif sname == "LaboratoryResults":
+            result_el = _find_child(section, "Result")
+            result_val = (
+                (_child_text(result_el, "Value") or ((result_el.text or "").strip() or None))
+                if result_el is not None
+                else None
+            )
+            unit_val = (
+                (_child_text(result_el, "UnitOfMeasure", "Unit") if result_el is not None else None)
+                or _child_text(section, "Unit", "UnitOfMeasure")
+            )
+            flag_el = _find_child(section, "ResultNormalAbnormalFlag")
+            abnormal_flag = (
+                (
+                    _child_text(flag_el, "resultNormalAbnormalFlagAsEnum", "ResultNormalAbnormalFlagAsEnum")
+                    or ((flag_el.text or "").strip() or None)
+                )
+                if flag_el is not None
+                else None
+            ) or _child_text(section, "AbnormalFlag")
+
             chart.lab_results.append(
                 {
                     "source_id": _child_text(section, "LabID"),
                     "accession_number": _child_text(section, "AccessionNumber"),
-                    "lab_name": _child_text(section, "LabName"),
+                    "lab_name": _child_text(section, "LabName", "LaboratoryName"),
                     "test_name": _child_text(section, "TestName", "TestNameReportedByLab") or "",
-                    "loinc": _child_text(section, "LOINC"),
-                    "result": _child_text(section, "Result"),
-                    "unit": _child_text(section, "Unit"),
+                    "loinc": _child_text(section, "LOINC", "LabTestCode"),
+                    "result": result_val,
+                    "unit": unit_val,
                     "ref_low": _child_text(section, "ReferenceRangeLow"),
                     "ref_high": _child_text(section, "ReferenceRangeHigh"),
                     "ref_text": _child_text(section, "ReferenceRangeText"),
-                    "abnormal_flag": _child_text(section, "AbnormalFlag"),
+                    "abnormal_flag": abnormal_flag,
                     "collection_date": _extract_date_parts(_find_child(section, "CollectionDateTime")),
                     "notes": _child_text(section, "Notes"),
                 }
@@ -540,7 +715,10 @@ def parse_cds_patient_xml(
         elif sname == "Reports":
             content_el = _find_child(section, "Content")
             media_extracted = _find_child(content_el, "MediaExtracted") if content_el is not None else None
-            media_path = _child_text(content_el, "MediaPath") if content_el is not None else None
+            media_path = (
+                (_child_text(content_el, "MediaPath", "FilePath") if content_el is not None else None)
+                or _child_text(section, "FilePath", "MediaPath")
+            )
             text_content = _child_text(content_el, "TextContent") if content_el is not None else None
             chart.reports.append(
                 {
@@ -570,16 +748,167 @@ def parse_cds_patient_xml(
                 }
             )
 
+        elif sname == "CareElements":
+            for child in section:
+                if not isinstance(child.tag, str):
+                    continue
+                cname = _local(child.tag)
+                dt = _extract_date_parts(_find_child(child, "Date"))
+                notes = _child_text(child, "Notes")
+                if cname == "Weight":
+                    val = _child_text(child, "Weight") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "WT",
+                                "value": val,
+                                "unit": _child_text(child, "WeightUnit") or "kg",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "Height":
+                    val = _child_text(child, "Height") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "HT",
+                                "value": val,
+                                "unit": _child_text(child, "HeightUnit") or "cm",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "BloodPressure":
+                    sys_bp = _child_text(child, "SystolicBP")
+                    dia_bp = _child_text(child, "DiastolicBP")
+                    bp_unit = _child_text(child, "BPUnit") or "mmHg"
+                    if sys_bp and dia_bp:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "BP",
+                                "value": f"{sys_bp}/{dia_bp}",
+                                "unit": bp_unit,
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                    elif sys_bp:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "SYSTOLIC_BP",
+                                "value": sys_bp,
+                                "unit": bp_unit,
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                    elif dia_bp:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "DIASTOLIC_BP",
+                                "value": dia_bp,
+                                "unit": bp_unit,
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "WaistCircumference":
+                    val = _child_text(child, "WaistCircumference") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "WAIST",
+                                "value": val,
+                                "unit": _child_text(child, "WaistCircumferenceUnit") or "cm",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "BMI":
+                    val = _child_text(child, "BMI") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "BMI",
+                                "value": val,
+                                "unit": "kg/m2",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "Temperature":
+                    val = _child_text(child, "Temperature") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "TEMP",
+                                "value": val,
+                                "unit": _child_text(child, "TemperatureUnit") or "C",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "HeartRate":
+                    val = _child_text(child, "HeartRate") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "HR",
+                                "value": val,
+                                "unit": "bpm",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "OxygenSaturation":
+                    val = _child_text(child, "OxygenSaturation") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "SPO2",
+                                "value": val,
+                                "unit": "%",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "RespiratoryRate":
+                    val = _child_text(child, "RespiratoryRate") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.measurements.append(
+                            {
+                                "source_id": None,
+                                "type": "RR",
+                                "value": val,
+                                "unit": "/min",
+                                "date": dt,
+                                "notes": notes,
+                            }
+                        )
+
         elif sname == "Appointments":
+            apt_date_parts = _extract_date_parts(_find_child(section, "AppointmentDate"))
+            apt_date = apt_date_parts["full"] or apt_date_parts["year_month"] or apt_date_parts["year_only"]
             chart.appointments.append(
                 {
                     "source_id": _child_text(section, "AppointmentID"),
-                    "date": _child_text(section, "AppointmentDate"),
+                    "date": apt_date,
                     "time": _child_text(section, "AppointmentTime"),
                     "duration": _child_text(section, "Duration"),
                     "purpose": _child_text(section, "AppointmentPurpose"),
                     "status": _child_text(section, "AppointmentStatus"),
-                    "provider": _child_text(section, "ProviderName"),
+                    "provider": _child_text(section, "ProviderName") or _extract_person_name(_find_child(section, "Provider")),
                     "notes": _child_text(section, "Notes"),
                 }
             )

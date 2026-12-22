@@ -13,6 +13,7 @@ import psycopg
 from app import MAPPER_VERSION
 from app.core.audit import write_staging_audit
 from app.core.auth import AuthenticatedUser, enforce_clinician_signoff_authority
+from app.core.encryption import FieldEncryptor
 from app.core.jobs import get_job, transition_job
 
 NON_INJECTION_SCREENING_GAP_NOTICE = (
@@ -31,7 +32,7 @@ def compute_staged_data_hash(conn: psycopg.Connection, job_id: UUID | str) -> st
             """
             SELECT target_table, source_record_key, source_content_hash
             FROM public.migration_records
-            WHERE job_id = %s
+            WHERE job_id = %s AND cutover_status != 'skipped'
             ORDER BY target_table, source_record_key
             """,
             (str(job_id),),
@@ -110,7 +111,7 @@ def build_reconciliation_report(
             """
             SELECT target_table, count(*) AS cnt
             FROM public.migration_records
-            WHERE job_id = %s
+            WHERE job_id = %s AND cutover_status != 'skipped'
             GROUP BY target_table
             ORDER BY target_table
             """,
@@ -131,6 +132,7 @@ def build_reconciliation_report(
 
     parsed_count = sum(r["cnt"] for r in pat_rows if r["parse_status"] == "parsed")
     failed_count = sum(r["cnt"] for r in pat_rows if r["parse_status"] == "failed")
+    exact_matches = sum(r["cnt"] for r in pat_rows if r["dedup_status"] == "exact_match")
     probable_matches = sum(r["cnt"] for r in pat_rows if r["dedup_status"] == "probable_match")
     conflicts = sum(r["cnt"] for r in pat_rows if r["dedup_status"] == "conflict")
 
@@ -157,6 +159,7 @@ def build_reconciliation_report(
         "mapper_version": MAPPER_VERSION,
         "parsed_patients": parsed_count,
         "failed_patients": failed_count,
+        "exact_duplicate_patients": exact_matches,
         "probable_duplicate_patients": probable_matches,
         "conflicting_patients": conflicts,
         "manifest_counts": {
@@ -175,6 +178,162 @@ def build_reconciliation_report(
         "scope_gaps": list(dict.fromkeys([NON_INJECTION_SCREENING_GAP_NOTICE, *expected_gaps])),
     }
     return report
+
+
+def resolve_duplicate_patient(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    patient_staging_id: UUID | str,
+    action: str,
+    user: AuthenticatedUser,
+    encryptor: FieldEncryptor | None = None,
+) -> dict[str, Any]:
+    """Clinician resolution for a flagged intra-job duplicate patient before sign-off.
+
+    Actions:
+    - 'skip_duplicate': Exclude this duplicate chart's staged records from cutover
+      (sets cutover_status='skipped') and resolve its blocking duplicate warnings.
+    - 'keep_separate': Keep this chart as a separate patient, resolve its blocking duplicate
+      warnings, and if its email collides with another active staged patient in this job,
+      clear its email to NULL with an explicit non-silent warning.
+    """
+    if action not in {"skip_duplicate", "keep_separate"}:
+        raise ValueError("invalid_duplicate_resolution_action")
+
+    job = get_job(conn, job_id)
+    if not job:
+        raise ValueError("job_not_found")
+    enforce_clinician_signoff_authority(user, job["clinic_id"])
+    if job["status"] not in {"awaiting_signoff", "failed"}:
+        raise ValueError(f"invalid_job_status_for_duplicate_resolution:{job['status']}")
+
+    encryptor = encryptor or FieldEncryptor()
+    email_cleared = False
+    skipped_records = 0
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM public.migration_patients WHERE id = %s AND job_id = %s FOR UPDATE",
+            (str(patient_staging_id), str(job_id)),
+        )
+        pat = cur.fetchone()
+        if not pat:
+            raise ValueError("patient_not_found")
+
+        if action == "skip_duplicate":
+            cur.execute(
+                """
+                UPDATE public.migration_records
+                SET cutover_status = 'skipped'
+                WHERE job_id = %s AND patient_staging_id = %s AND cutover_status = 'staged'
+                """,
+                (str(job_id), str(patient_staging_id)),
+            )
+            skipped_records = cur.rowcount
+        else:
+            # keep_separate: check if this patient's email collides with another active staged patient
+            cur.execute(
+                """
+                SELECT id, patient_staging_id, encrypted_row_json
+                FROM public.migration_records
+                WHERE job_id = %s AND target_table = 'fhir_patients' AND cutover_status != 'skipped'
+                """,
+                (str(job_id),),
+            )
+            pat_recs = cur.fetchall()
+            target_rec = None
+            other_emails: set[str] = set()
+            for r in pat_recs:
+                data = encryptor.decrypt_json(r["encrypted_row_json"])
+                em = (data.get("email") or "").strip().lower()
+                if str(r["patient_staging_id"]) == str(patient_staging_id):
+                    target_rec = (r, data, em)
+                elif em:
+                    other_emails.add(em)
+            if target_rec and target_rec[2] and target_rec[2] in other_emails:
+                rec_row, data, _ = target_rec
+                data["email"] = None
+                new_enc = encryptor.encrypt_json(data)
+                new_hash = hashlib.sha256(
+                    json.dumps(data, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+                cur.execute(
+                    """
+                    UPDATE public.migration_records
+                    SET encrypted_row_json = %s, source_content_hash = %s
+                    WHERE id = %s
+                    """,
+                    (new_enc, new_hash, str(rec_row["id"])),
+                )
+                enc_warn = encryptor.encrypt_str(
+                    f"Duplicate email cleared to NULL when clinician chose keep_separate for patient key {pat['source_patient_key']}."
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.migration_warnings (
+                        job_id, clinic_id, patient_staging_id, clinical_category,
+                        warning_code, severity, source_path, encrypted_raw_text, resolved, resolved_by
+                    ) VALUES (%s, %s, %s, 'demographics', 'duplicate_email_cleared_on_keep_separate', 'warning', %s, %s, true, %s)
+                    """,
+                    (
+                        str(job_id),
+                        str(job["clinic_id"]),
+                        str(patient_staging_id),
+                        pat["source_file"],
+                        enc_warn,
+                        str(user.id),
+                    ),
+                )
+                email_cleared = True
+
+        # Resolve blocking duplicate warnings for this patient
+        cur.execute(
+            """
+            UPDATE public.migration_warnings
+            SET resolved = true, resolved_by = %s
+            WHERE job_id = %s
+              AND patient_staging_id = %s
+              AND severity = 'blocking'
+              AND warning_code LIKE 'intra_job_duplicate%%'
+              AND resolved = false
+            """,
+            (str(user.id), str(job_id), str(patient_staging_id)),
+        )
+        warnings_resolved = cur.rowcount
+
+    new_hash = compute_staged_data_hash(conn, job_id)
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE public.migration_jobs SET staged_data_hash = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            (new_hash, str(job_id)),
+        )
+
+    write_staging_audit(
+        conn,
+        clinic_id=job["clinic_id"],
+        job_id=job_id,
+        event_type="duplicate_patient_resolved",
+        action=f"resolve_duplicate_{action}",
+        resource_type="migration_patient",
+        resource_id=str(patient_staging_id),
+        actor_id=user.id,
+        actor_role=user.role,
+        details={
+            "resolution": action,
+            "skipped_records": skipped_records,
+            "warnings_resolved": warnings_resolved,
+            "email_cleared": email_cleared,
+        },
+    )
+    return {
+        "patient_staging_id": str(patient_staging_id),
+        "action": action,
+        "skipped_records": skipped_records,
+        "warnings_resolved": warnings_resolved,
+        "email_cleared": email_cleared,
+        "staged_data_hash": new_hash,
+    }
 
 
 def record_cutover_signoff(

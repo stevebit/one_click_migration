@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,16 @@ from app.config import get_settings
 from app.core.archive import GENERATED_ARCHIVE_DISCLAIMER, generate_legacy_chart_pdf
 from app.core.audit import write_staging_audit
 from app.core.cds_parser import UnsafeXMLError, parse_cds_patient_xml
-from app.core.deduplicator import match_patient_in_enclave
+from app.core.deduplicator import IntraJobPatientIndex, match_patient_in_enclave
 from app.core.encryption import FieldEncryptor
 from app.core.fhir_mapper import StagedRecord, map_patient_chart
-from app.core.jobs import get_job, transition_job
+from app.core.jobs import (
+    JobAlreadyProcessingError,
+    get_job,
+    release_job_lock,
+    transition_job,
+    try_acquire_job_lock,
+)
 from app.core.upload import StorageBackend, get_storage, scan_job_files
 from app.core.validator import build_reconciliation_report
 
@@ -113,30 +120,98 @@ def run_dry_run_pipeline(
     storage: StorageBackend | None = None,
     encryptor: FieldEncryptor | None = None,
     enable_ai_suggestions: bool = False,
+    _lock_held: bool = False,
 ) -> dict[str, Any]:
     """Run Stages 1 (scan) -> 2 (parse) -> 3 (map & zero-drop) -> 4 (reconcile & sample selection)."""
     settings = get_settings()
     storage = storage or get_storage()
     encryptor = encryptor or FieldEncryptor()
 
-    job = get_job(staging_c, job_id)
-    if not job:
-        raise ValueError("job_not_found")
-    clinic_id = job["clinic_id"]
-    adapter = get_adapter(job["adapter_name"])
+    acquired_here = False
+    if not _lock_held:
+        if not try_acquire_job_lock(staging_c, job_id):
+            raise JobAlreadyProcessingError("job_already_processing")
+        acquired_here = True
 
-    # Stage 1: Scan uploaded files
-    if job["status"] == "uploaded":
-        scan_job_files(
+    try:
+        return _run_dry_run_pipeline_locked(
             staging_c,
+            enclave_c,
             job_id=job_id,
-            clinic_id=clinic_id,
             actor_id=actor_id,
             actor_role=actor_role,
             storage=storage,
+            encryptor=encryptor,
+            enable_ai_suggestions=enable_ai_suggestions,
+            settings=settings,
         )
-        transition_job(staging_c, job_id=job_id, to_status="scanned", actor_id=actor_id, actor_role=actor_role)
-        staging_c.commit()
+    finally:
+        if acquired_here:
+            release_job_lock(staging_c, job_id)
+
+
+def _run_dry_run_pipeline_locked(
+    staging_c: psycopg.Connection,
+    enclave_c: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    actor_id: UUID | str | None,
+    actor_role: str | None,
+    storage: StorageBackend,
+    encryptor: FieldEncryptor,
+    enable_ai_suggestions: bool,
+    settings: Any,
+) -> dict[str, Any]:
+    # Unified locking order everywhere: lock migration_jobs row FIRST before touching migration_files.
+    # Retry once on DeadlockDetected as defense-in-depth.
+    job: dict[str, Any] | None = None
+    for attempt in range(2):
+        try:
+            with staging_c.cursor() as cur:
+                cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR UPDATE", (str(job_id),))
+                row = cur.fetchone()
+            if not row:
+                raise ValueError("job_not_found")
+            job = dict(row)
+            clinic_id = job["clinic_id"]
+
+            if job["status"] == "awaiting_signoff":
+                staging_c.commit()
+                return dict(job["reconciliation_json"] or {})
+            if job["status"] in {"parsed", "mapped"}:
+                staging_c.rollback()
+                raise JobAlreadyProcessingError("job_already_processing")
+            if job["status"] not in {"uploaded", "scanned"}:
+                staging_c.rollback()
+                raise ValueError(f"invalid_job_status_for_dry_run:{job['status']}")
+
+            # Stage 1: Scan uploaded files while holding job row lock (migration_jobs -> migration_files order)
+            if job["status"] == "uploaded":
+                scan_job_files(
+                    staging_c,
+                    job_id=job_id,
+                    clinic_id=clinic_id,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    storage=storage,
+                )
+                job = transition_job(
+                    staging_c, job_id=job_id, to_status="scanned", actor_id=actor_id, actor_role=actor_role
+                )
+                staging_c.commit()
+            else:
+                staging_c.commit()
+            break
+        except psycopg.errors.DeadlockDetected:
+            staging_c.rollback()
+            if attempt == 0:
+                time.sleep(0.1)
+                continue
+            raise
+
+    assert job is not None
+    clinic_id = job["clinic_id"]
+    adapter = get_adapter(job["adapter_name"])
 
     # Load uploaded file records
     with staging_c.cursor() as cur:
@@ -272,6 +347,7 @@ def run_dry_run_pipeline(
 
             referenced_companions: set[str] = set()
             seen_patient_keys: set[str] = set()
+            intra_index = IntraJobPatientIndex()
 
             # Stage 2 & 3: Stream one patient XML at a time (never hold entire clinic in RAM)
             for member in xml_members:
@@ -321,6 +397,7 @@ def run_dry_run_pipeline(
                     continue
 
                 demo = chart.demographics
+                hin_blind = encryptor.health_card_blind_index(demo.get("health_card_number"))
                 dedup = match_patient_in_enclave(
                     enclave_c,
                     hin=demo.get("health_card_number"),
@@ -330,9 +407,17 @@ def run_dry_run_pipeline(
                     gender=demo.get("gender"),
                     encryptor=encryptor,
                 )
+                intra = intra_index.match(
+                    hin_blind_index=hin_blind,
+                    birth_date=demo.get("birth_date"),
+                    family_name=demo.get("family_name"),
+                    given_name=demo.get("given_name"),
+                    gender=demo.get("gender"),
+                    email=demo.get("email"),
+                )
                 existing_uuid = (
                     str(dedup.matched_enclave_patient_id)
-                    if dedup.status == "exact_match" and dedup.matched_enclave_patient_id
+                    if dedup.status == "exact_match" and dedup.matched_enclave_patient_id and intra.status == "new"
                     else None
                 )
 
@@ -349,6 +434,9 @@ def run_dry_run_pipeline(
                 referenced_companions.update(bundle.referenced_companions)
                 seen_patient_keys.add(bundle.patient_key)
                 patient_key_to_uuid[bundle.patient_key] = bundle.patient_uuid
+
+                effective_dedup_status = dedup.status
+                matched_enclave_id = dedup.matched_enclave_patient_id
 
                 if dedup.status == "conflict":
                     bundle.risk_score += 50
@@ -372,6 +460,37 @@ def run_dry_run_pipeline(
                             "severity": "warning",
                             "source_path": chart.source_file,
                             "raw_text": "Probable match on Name+DOB+Sex without HIN; requires human review (not auto-merged).",
+                        }
+                    )
+
+                if intra.status != "new":
+                    if effective_dedup_status == "new" or intra.status == "conflict":
+                        effective_dedup_status = intra.status
+                        if dedup.status == "new":
+                            matched_enclave_id = None
+                    if intra.status == "conflict":
+                        bundle.risk_score += 50
+                    elif intra.status == "exact_match":
+                        bundle.risk_score += 30
+                    else:
+                        bundle.risk_score += 20
+                    if intra.reason:
+                        bundle.risk_reasons.append(intra.reason)
+                    if intra.duplicate_email and intra.reason != "intra_job_duplicate_email":
+                        bundle.risk_reasons.append("intra_job_duplicate_email")
+                    if intra.matched_patient_key:
+                        bundle.risk_reasons.append(f"matched_staged_patient:{intra.matched_patient_key}")
+                    bundle.warnings.append(
+                        {
+                            "category": "demographics",
+                            "code": intra.reason or "intra_job_duplicate_patient",
+                            "severity": "blocking",
+                            "source_path": chart.source_file,
+                            "raw_text": (
+                                f"Intra-job duplicate ({intra.status}: {intra.reason}) matches staged patient "
+                                f"key={intra.matched_patient_key} (staging_id={intra.matched_staging_id}). "
+                                f"Requires clinician resolution before sign-off (never auto-merged)."
+                            ),
                         }
                     )
 
@@ -428,9 +547,9 @@ def run_dry_run_pipeline(
                             chart.source_file,
                             bundle.patient_key,
                             chart.content_hash,
-                            dedup.status,
-                            str(dedup.matched_enclave_patient_id) if dedup.matched_enclave_patient_id else None,
-                            encryptor.health_card_blind_index(demo.get("health_card_number")),
+                            effective_dedup_status,
+                            str(matched_enclave_id) if matched_enclave_id else None,
+                            hin_blind,
                             encryptor.demographic_match_key(
                                 demo.get("family_name"), demo.get("given_name"), demo.get("birth_date"), demo.get("gender")
                             ),
@@ -445,6 +564,17 @@ def run_dry_run_pipeline(
                         ),
                     )
                     patient_staging_id = str(cur.fetchone()["id"])
+
+                intra_index.register(
+                    patient_key=bundle.patient_key,
+                    staging_id=patient_staging_id,
+                    hin_blind_index=hin_blind,
+                    birth_date=demo.get("birth_date"),
+                    family_name=demo.get("family_name"),
+                    given_name=demo.get("given_name"),
+                    gender=demo.get("gender"),
+                    email=demo.get("email"),
+                )
 
                 # Stage Legacy PDF Chart Archive as fhir_documents row
                 bundle.records.append(

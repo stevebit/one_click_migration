@@ -14,19 +14,23 @@
           <xs:complexType>
             <xs:sequence>
               <xs:element name="Demographics" type="xs:anyType" minOccurs="1" maxOccurs="1"/>
-              <xs:element name="AllergiesAndAdverseReactions" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="MedicationsAndTreatments" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="ProblemList" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="PastHealth" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="FamilyHistory" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="RiskFactors" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="Immunizations" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="ClinicalNotes" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="LaboratoryResults" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="Reports" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="Measurements" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:element name="Appointments" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
-              <xs:any namespace="##any" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:choice minOccurs="0" maxOccurs="unbounded">
+                <xs:element name="AllergiesAndAdverseReactions" type="xs:anyType"/>
+                <xs:element name="MedicationsAndTreatments" type="xs:anyType"/>
+                <xs:element name="ProblemList" type="xs:anyType"/>
+                <xs:element name="PastHealth" type="xs:anyType"/>
+                <xs:element name="FamilyHistory" type="xs:anyType"/>
+                <xs:element name="RiskFactors" type="xs:anyType"/>
+                <xs:element name="Immunizations" type="xs:anyType"/>
+                <xs:element name="ClinicalNotes" type="xs:anyType"/>
+                <xs:element name="LaboratoryResults" type="xs:anyType"/>
+                <xs:element name="Reports" type="xs:anyType"/>
+                <xs:element name="Measurements" type="xs:anyType"/>
+                <xs:element name="Appointments" type="xs:anyType"/>
+                <xs:element name="CareElements" type="xs:anyType"/>
+                <xs:element name="AlertsAndSpecialNeeds" type="xs:anyType"/>
+                <xs:element name="NewCategory" type="xs:anyType"/>
+              </xs:choice>
             </xs:sequence>
             <xs:anyAttribute processContents="lax"/>
           </xs:complexType>
