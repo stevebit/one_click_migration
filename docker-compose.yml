@@ -1,0 +1,81 @@
+services:
+  staging-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: migration_user
+      POSTGRES_PASSWORD: migration_local_password
+      POSTGRES_DB: migration_staging
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./app/db/schema/staging/001_staging_schema.sql:/docker-entrypoint-initdb.d/001_staging_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U migration_user -d migration_staging"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  enclave-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: enclave_user
+      POSTGRES_PASSWORD: enclave_local_password
+      POSTGRES_DB: clinic_enclave
+    ports:
+      - "5434:5432"
+    volumes:
+      - ./app/db/schema/target/northstar_staging_chart_subset.sql:/docker-entrypoint-initdb.d/001_northstar_staging_chart_subset.sql:ro
+      - ./app/db/schema/target/required_enclave_overlay.sql:/docker-entrypoint-initdb.d/002_required_enclave_overlay.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U enclave_user -d clinic_enclave"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    command: "azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --skipApiVersionCheck"
+    ports:
+      - "10000:10000"
+
+  web:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: local
+      STAGING_DATABASE_URL: postgresql://migration_user:migration_local_password@staging-db:5432/migration_staging
+      ENCLAVE_DATABASE_URL: postgresql://enclave_user:enclave_local_password@enclave-db:5432/clinic_enclave
+      AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+      FIELD_ENCRYPTION_KEY: bG9jYWxfZGV2X2ZpZWxkX2VuY3J5cHRpb25fa2V5XzM=
+      BLIND_INDEX_KEY: bG9jYWxfZGV2X2JsaW5kX2luZGV4X2tleV8zMl9ieXQ=
+      AUTH_SECRET_KEY: local-dev-auth-secret-change-in-prod
+      MALWARE_SCANNER_BACKEND: stub_local
+    depends_on:
+      staging-db:
+        condition: service_healthy
+      enclave-db:
+        condition: service_healthy
+      azurite:
+        condition: service_started
+
+  worker:
+    build: .
+    command: python -m app.worker
+    environment:
+      APP_ENV: local
+      STAGING_DATABASE_URL: postgresql://migration_user:migration_local_password@staging-db:5432/migration_staging
+      ENCLAVE_DATABASE_URL: postgresql://enclave_user:enclave_local_password@enclave-db:5432/clinic_enclave
+      AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+      FIELD_ENCRYPTION_KEY: bG9jYWxfZGV2X2ZpZWxkX2VuY3J5cHRpb25fa2V5XzM=
+      BLIND_INDEX_KEY: bG9jYWxfZGV2X2JsaW5kX2luZGV4X2tleV8zMl9ieXQ=
+      AUTH_SECRET_KEY: local-dev-auth-secret-change-in-prod
+      MALWARE_SCANNER_BACKEND: stub_local
+    depends_on:
+      staging-db:
+        condition: service_healthy
+      enclave-db:
+        condition: service_healthy
+      azurite:
+        condition: service_started

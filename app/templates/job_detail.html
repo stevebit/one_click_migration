@@ -1,0 +1,258 @@
+{% extends "base.html" %}
+{% block title %}Job {{ job.id }} — Northstar Migration{% endblock %}
+{% block content %}
+<div class="card">
+  <a href="/">&larr; All Jobs</a>
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:8px;">
+    <div>
+      <h2 style="margin:0;">Migration Job <code>{{ job.id }}</code></h2>
+      <p style="margin:6px 0 0;">
+        Adapter: <strong>{{ job.adapter_name }}</strong> ·
+        Mode: <strong>{{ job.mode }}</strong> ·
+        Status: <span class="badge {% if job.status in ['cut_over','accepted','wiped'] %}badge-ok{% elif job.status in ['failed','rejected'] %}badge-block{% else %}badge-warn{% endif %}">{{ job.status }}</span> ·
+        Mapper: <code>{{ job.mapper_version }}</code>
+      </p>
+      <p style="font-size: 12px; color: #475569; margin: 4px 0 0;">Staged Data Hash: <code>{{ job.staged_data_hash or "pending" }}</code></p>
+    </div>
+    <div class="row-actions">
+      {% if job.status == 'uploaded' %}
+        <button class="btn btn-primary" onclick="runDryRun()">Run Dry-Run Pipeline</button>
+      {% elif job.status == 'approved' %}
+        <button class="btn btn-success" onclick="executeCutover()">One-Click Cutover to Enclave</button>
+      {% elif job.status == 'cut_over' %}
+        {% if user.role == 'clinic_clinician' %}
+          <button class="btn btn-success" onclick="finalAcceptance()">Sign-Off 2: Final Acceptance</button>
+        {% endif %}
+        <button class="btn btn-danger" onclick="rollbackCutover()">Rollback Batch</button>
+      {% elif job.status == 'accepted' %}
+        <button class="btn btn-danger" onclick="wipeStaging()">Execute Verified Staging Wipe</button>
+      {% endif %}
+      <a class="btn btn-secondary" href="/api/jobs/{{ job.id }}/certificate.pdf" target="_blank">Completion Certificate PDF</a>
+    </div>
+  </div>
+</div>
+
+{% if job.status == 'uploaded' %}
+<div class="card">
+  <h3>Stage 1 — Upload Clinic Export Kit</h3>
+  <form onsubmit="handleUpload(event)" class="row-actions">
+    <select id="upload-role">
+      <option value="cds_zip">CDS 5.1/5.2 XML ZIP</option>
+      <option value="patient_list_csv">Patient List CSV / .txt</option>
+      <option value="appointments_csv">Appointments CSV</option>
+      <option value="address_book_csv">Address Book CSV</option>
+      <option value="bulk_pdf_zip">Bulk PDF Charts ZIP</option>
+    </select>
+    <input type="file" id="upload-file" required />
+    <button type="submit" class="btn btn-primary">Upload File</button>
+  </form>
+  {% if files %}
+  <table style="margin-top: 12px;">
+    <thead><tr><th>Role</th><th>Filename</th><th>Size</th><th>Scan Status</th></tr></thead>
+    <tbody>
+      {% for f in files %}
+      <tr><td><code>{{ f.file_role }}</code></td><td>{{ f.original_filename }}</td><td>{{ f.size_bytes }} bytes</td><td><span class="badge">{{ f.scan_status }}</span></td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endif %}
+
+{% set recon = job.reconciliation_json or {} %}
+{% if recon %}
+<div class="card">
+  <h3>Stage 4 — Dry-Run Reconciliation Summary</h3>
+  <div class="grid-3">
+    <div><strong>Parsed Patients:</strong> {{ recon.get('parsed_patients', 0) }} (Failed: {{ recon.get('failed_patients', 0) }})</div>
+    <div><strong>Sample Charts Selected:</strong> {{ recon.get('sample_count', 0) }}</div>
+    <div><strong>Blocking Unresolved Warnings:</strong> <span class="badge {% if recon.get('blocking_unresolved_warnings', 0) > 0 %}badge-block{% else %}badge-ok{% endif %}">{{ recon.get('blocking_unresolved_warnings', 0) }}</span></div>
+    <div><strong>Uncoded Allergies:</strong> {{ recon.get('uncoded_allergies', 0) }}</div>
+    <div><strong>Missing-DIN Active Meds:</strong> {{ recon.get('missing_din_active_meds', 0) }}</div>
+    <div><strong>Orphaned Attachments:</strong> {{ (recon.get('orphaned_attachments') or [])|length }}</div>
+  </div>
+  {% if recon.get('domain_counts') %}
+  <p style="font-size:13px; margin-top:12px;"><strong>Staged Domain Counts:</strong>
+    {% for tbl, cnt in recon.get('domain_counts').items() %}
+      <span class="badge" style="margin:2px;">{{ tbl }}: {{ cnt }}</span>
+    {% endfor %}
+  </p>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if job.status == 'awaiting_signoff' and user.role == 'clinic_clinician' %}
+<div class="card" style="border-color: #2563eb;">
+  <h3>Sign-Off 1 — Clinician Cutover Authorization</h3>
+  <p style="font-size: 13px; color: #475569;">Only a named clinician for this clinic may authorize cutover. Review the sample charts below and acknowledge the scope limits:</p>
+  <form onsubmit="submitCutoverSignoff(event)">
+    {% for gap in (recon.get('scope_gaps') or []) %}
+    <label style="display:block; font-size:13px; margin-bottom:6px;">
+      <input type="checkbox" class="scope-ack" value="{{ gap }}" required /> {{ gap }}
+    </label>
+    {% endfor %}
+    <div style="margin: 10px 0;">
+      <input type="text" id="signoff-notes" placeholder="Clinician review notes (no PHI)" style="width: 60%;" />
+    </div>
+    <button type="submit" class="btn btn-success">Approve Sample Charts &amp; Authorize Cutover</button>
+  </form>
+</div>
+{% endif %}
+
+<div class="card">
+  <h3>Sample Charts (5–30 Risk-Selected) &amp; Staged Patients ({{ patients|length }})</h3>
+  <table>
+    <thead>
+      <tr><th>Patient Key</th><th>Parse</th><th>Dedup</th><th>Risk Score</th><th>Sample?</th><th>Archive</th><th>Action</th></tr>
+    </thead>
+    <tbody>
+      {% for p in patients %}
+      <tr>
+        <td><code>{{ p.source_patient_key }}</code></td>
+        <td>{{ p.parse_status }}</td>
+        <td>{{ p.dedup_status }}</td>
+        <td>{{ p.risk_score }}</td>
+        <td>{% if p.sample_selected %}<span class="badge badge-warn">Sample</span>{% else %}—{% endif %}</td>
+        <td>{{ p.archive_source or "—" }}</td>
+        <td><a class="btn btn-secondary" style="padding:4px 8px;" href="/ui/jobs/{{ job.id }}/patients/{{ p.id }}">Side-by-side review</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if warnings %}
+<div class="card">
+  <h3>Zero-Drop Warnings &amp; Unmapped Items ({{ warnings|length }})</h3>
+  <table>
+    <thead><tr><th>Category</th><th>Code</th><th>Severity</th><th>Preserved Raw Text</th><th>Status</th></tr></thead>
+    <tbody>
+      {% for w in warnings %}
+      <tr>
+        <td>{{ w.category }}</td>
+        <td><code>{{ w.code }}</code></td>
+        <td><span class="badge {% if w.severity == 'blocking' %}badge-block{% else %}badge-warn{% endif %}">{{ w.severity }}</span></td>
+        <td style="max-width:420px; word-break:break-word;">{{ w.raw_text }}</td>
+        <td>
+          {% if w.resolved %}
+            <span class="badge badge-ok">Resolved</span>
+          {% elif user.role == 'clinic_clinician' %}
+            <button class="btn btn-secondary" style="padding:4px 8px;" onclick="resolveWarning('{{ w.id }}')">Resolve</button>
+          {% else %}
+            <span class="badge">Open</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+{% if ai_suggestions %}
+<div class="card">
+  <h3>Clinician-Gated AI / OCR Suggestions ({{ ai_suggestions|length }})</h3>
+  <p style="font-size:13px; color:#475569;">Strictly unverified until clinician review. Never auto-written to clinical tables.</p>
+  <table>
+    <thead><tr><th>Type</th><th>Details</th><th>Page</th><th>Confidence</th><th>Status / Action</th></tr></thead>
+    <tbody>
+      {% for s in ai_suggestions %}
+      <tr>
+        <td><code>{{ s.suggestion_type }}</code></td>
+        <td><code>{{ s.payload }}</code></td>
+        <td>p. {{ s.source_page }}</td>
+        <td>{{ s.confidence }}</td>
+        <td>
+          {% if s.status == 'unverified' and user.role == 'clinic_clinician' %}
+            <button class="btn btn-success" style="padding:4px 8px;" onclick="reviewSuggestion('{{ s.id }}','approved')">Approve</button>
+            <button class="btn btn-danger" style="padding:4px 8px;" onclick="reviewSuggestion('{{ s.id }}','rejected')">Reject</button>
+          {% else %}
+            <span class="badge">{{ s.status }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<script>
+const JOB_ID = "{{ job.id }}";
+
+async function handleUpload(e) {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.append('file_role', document.getElementById('upload-role').value);
+  fd.append('file', document.getElementById('upload-file').files[0]);
+  const res = await fetch(`/api/jobs/${JOB_ID}/upload`, { method: 'POST', body: fd });
+  const data = await res.json();
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Upload failed', false); }
+}
+
+async function runDryRun() {
+  const res = await fetch(`/api/jobs/${JOB_ID}/dry-run`, { method: 'POST' });
+  const data = await res.json();
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Dry-run failed', false); }
+}
+
+async function resolveWarning(wid) {
+  const res = await fetch(`/api/jobs/${JOB_ID}/warnings/${wid}/resolve`, { method: 'POST' });
+  if (res.ok) { window.location.reload(); } else { showToast('Could not resolve warning', false); }
+}
+
+async function reviewSuggestion(sid, decision) {
+  const res = await fetch(`/api/jobs/${JOB_ID}/ai-suggestions/${sid}/review`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision })
+  });
+  if (res.ok) { window.location.reload(); } else { showToast('Could not update suggestion', false); }
+}
+
+async function submitCutoverSignoff(e) {
+  e.preventDefault();
+  const acks = Array.from(document.querySelectorAll('.scope-ack:checked')).map(el => el.value);
+  const res = await fetch(`/api/jobs/${JOB_ID}/cutover-signoff`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      acknowledged_scope_limits: acks,
+      notes: document.getElementById('signoff-notes').value
+    })
+  });
+  const data = await res.json();
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Sign-off blocked', false); }
+}
+
+async function executeCutover() {
+  const res = await fetch(`/api/jobs/${JOB_ID}/cutover`, { method: 'POST' });
+  const data = await res.json();
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Cutover failed', false); }
+}
+
+async function rollbackCutover() {
+  if (!confirm('Roll back this cutover batch from the clinic enclave?')) return;
+  const res = await fetch(`/api/jobs/${JOB_ID}/rollback`, { method: 'POST' });
+  const data = await res.json();
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Rollback blocked', false); }
+}
+
+async function finalAcceptance() {
+  const res = await fetch(`/api/jobs/${JOB_ID}/final-acceptance`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ notes: 'Clinician verified live enclave charts.' })
+  });
+  const data = await res.json();
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Final acceptance failed', false); }
+}
+
+async function wipeStaging() {
+  if (!confirm('Permanently wipe staging PHI for this accepted job?')) return;
+  const res = await fetch(`/api/jobs/${JOB_ID}/wipe?confirm_key_purged=true`, { method: 'POST' });
+  const data = await res.json();
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Wipe blocked', false); }
+}
+</script>
+{% endblock %}

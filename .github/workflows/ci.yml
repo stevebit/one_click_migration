@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      staging-db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: migration_user
+          POSTGRES_PASSWORD: migration_local_password
+          POSTGRES_DB: migration_staging
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      enclave-db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: enclave_user
+          POSTGRES_PASSWORD: enclave_local_password
+          POSTGRES_DB: clinic_enclave
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      azurite:
+        image: mcr.microsoft.com/azure-storage/azurite:latest
+        ports:
+          - 10000:10000
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Load local schemas
+        run: |
+          PGPASSWORD=migration_local_password psql -h localhost -p 5433 -U migration_user -d migration_staging -f app/db/schema/staging/001_staging_schema.sql
+          PGPASSWORD=enclave_local_password psql -h localhost -p 5434 -U enclave_user -d clinic_enclave -f app/db/schema/target/northstar_staging_chart_subset.sql
+          PGPASSWORD=enclave_local_password psql -h localhost -p 5434 -U enclave_user -d clinic_enclave -f app/db/schema/target/required_enclave_overlay.sql
+      - name: PHIPA copy hygiene check
+        run: "! grep -rn -i 'phipa compliant' app/ tests/"
+      - name: Run pytest suite
+        env:
+          APP_ENV: local
+          STAGING_DATABASE_URL: postgresql://migration_user:migration_local_password@localhost:5433/migration_staging
+          ENCLAVE_DATABASE_URL: postgresql://enclave_user:enclave_local_password@localhost:5434/clinic_enclave
+          STORAGE_BACKEND: azure
+        run: pytest -v

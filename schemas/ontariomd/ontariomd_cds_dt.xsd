@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="cds_dt"
+           xmlns:cdsd="cds_dt"
+           elementFormDefault="qualified">
+
+  <xs:complexType name="personNameSimple">
+    <xs:sequence>
+      <xs:element name="NamePrefix" type="xs:string" minOccurs="0"/>
+      <xs:element name="FirstName" type="xs:string" minOccurs="0"/>
+      <xs:element name="MiddleName" type="xs:string" minOccurs="0"/>
+      <xs:element name="LastName" type="xs:string" minOccurs="0"/>
+      <xs:element name="NameSuffix" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="dateFullOrPartial">
+    <xs:choice>
+      <xs:element name="FullDate" type="xs:string"/>
+      <xs:element name="YearMonth" type="xs:string"/>
+      <xs:element name="YearOnly" type="xs:string"/>
+      <xs:element name="FullDateTime" type="xs:string"/>
+    </xs:choice>
+  </xs:complexType>
+
+  <xs:complexType name="healthCard">
+    <xs:sequence>
+      <xs:element name="Number" type="xs:string" minOccurs="0"/>
+      <xs:element name="Version" type="xs:string" minOccurs="0"/>
+      <xs:element name="Expirydate" type="xs:string" minOccurs="0"/>
+      <xs:element name="ProvinceCode" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="address">
+    <xs:sequence>
+      <xs:element name="Formatted" type="xs:string" minOccurs="0"/>
+      <xs:element name="Structured" minOccurs="0">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="Line1" type="xs:string" minOccurs="0"/>
+            <xs:element name="Line2" type="xs:string" minOccurs="0"/>
+            <xs:element name="City" type="xs:string" minOccurs="0"/>
+            <xs:element name="CountrySubdivisionCode" type="xs:string" minOccurs="0"/>
+            <xs:element name="PostalZipCode" type="xs:string" minOccurs="0"/>
+          </xs:sequence>
+        </xs:complexType>
+      </xs:element>
+    </xs:sequence>
+    <xs:attribute name="addressType" type="xs:string" use="optional"/>
+  </xs:complexType>
+
+  <xs:complexType name="phoneNumber">
+    <xs:sequence>
+      <xs:element name="phoneNumber" type="xs:string" minOccurs="0"/>
+      <xs:element name="exchange" type="xs:string" minOccurs="0"/>
+      <xs:element name="areaCode" type="xs:string" minOccurs="0"/>
+      <xs:element name="number" type="xs:string" minOccurs="0"/>
+      <xs:element name="extension" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+    <xs:attribute name="phoneNumberType" type="xs:string" use="optional"/>
+  </xs:complexType>
+
+  <xs:complexType name="standardCoding">
+    <xs:sequence>
+      <xs:element name="StandardCodingSystem" type="xs:string" minOccurs="0"/>
+      <xs:element name="StandardCode" type="xs:string" minOccurs="0"/>
+      <xs:element name="StandardCodeDescription" type="xs:string" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+</xs:schema>

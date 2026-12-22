@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="cds"
+           xmlns:cds="cds"
+           xmlns:cdsd="cds_dt"
+           elementFormDefault="qualified">
+
+  <xs:import namespace="cds_dt" schemaLocation="ontariomd_cds_dt.xsd"/>
+
+  <xs:element name="OmdCds">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="PatientRecord" maxOccurs="unbounded">
+          <xs:complexType>
+            <xs:sequence>
+              <xs:element name="Demographics" type="xs:anyType" minOccurs="1" maxOccurs="1"/>
+              <xs:element name="AllergiesAndAdverseReactions" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="MedicationsAndTreatments" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="ProblemList" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="PastHealth" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="FamilyHistory" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="RiskFactors" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="Immunizations" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="ClinicalNotes" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="LaboratoryResults" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="Reports" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="Measurements" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:element name="Appointments" type="xs:anyType" minOccurs="0" maxOccurs="unbounded"/>
+              <xs:any namespace="##any" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+            </xs:sequence>
+            <xs:anyAttribute processContents="lax"/>
+          </xs:complexType>
+        </xs:element>
+      </xs:sequence>
+      <xs:attribute name="version" type="xs:string" use="optional"/>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>

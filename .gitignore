@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+
+# macOS / IDEs
+.DS_Store
+.vscode/
+.idea/
+
+# Safety: prevent accidental commit of real clinic exports or PHI drops
+exports/
+/staging/
+uploads/
+*.zip
+*.tar.gz
+*.sql.gz
+!tests/fixtures/synthetic/*.py
+!tests/fixtures/synthetic/*.xml
+!tests/fixtures/synthetic/*.csv
+!tests/fixtures/synthetic/*.txt

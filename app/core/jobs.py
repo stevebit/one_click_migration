@@ -1,0 +1,159 @@
+"""Enforced job state machine (BUILD_SPEC Section 4.1)."""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+import psycopg
+
+from app import MAPPER_VERSION
+from app.core.audit import write_staging_audit
+
+ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    "uploaded": {"scanned", "failed"},
+    "scanned": {"parsed", "failed"},
+    "parsed": {"mapped", "failed"},
+    "mapped": {"awaiting_signoff", "failed"},
+    "awaiting_signoff": {"approved", "rejected", "failed"},
+    "approved": {"cutting_over", "rejected", "failed"},
+    "cutting_over": {"cut_over", "failed", "rolled_back"},
+    "cut_over": {"accepted", "rolled_back", "failed"},
+    "accepted": {"wiped", "failed"},
+    "wiped": set(),
+    "rejected": {"uploaded", "scanned"},
+    "rolled_back": {"approved", "awaiting_signoff", "rejected"},
+    "failed": {
+        "uploaded",
+        "scanned",
+        "parsed",
+        "mapped",
+        "awaiting_signoff",
+        "approved",
+        "cutting_over",
+        "cut_over",
+        "accepted",
+    },
+}
+
+
+class IllegalStateTransitionError(ValueError):
+    """Raised when a job transition violates the enforced state machine."""
+
+
+def create_job(
+    conn: psycopg.Connection,
+    *,
+    clinic_id: UUID | str,
+    adapter_name: str,
+    mode: str,
+    created_by: UUID | str,
+    actor_role: str,
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO public.migration_jobs (
+                clinic_id, adapter_name, mode, status, mapper_version, created_by
+            ) VALUES (%s, %s, %s, 'uploaded', %s, %s)
+            RETURNING *
+            """,
+            (str(clinic_id), adapter_name, mode, MAPPER_VERSION, str(created_by)),
+        )
+        job = cur.fetchone()
+    write_staging_audit(
+        conn,
+        clinic_id=clinic_id,
+        job_id=job["id"],
+        event_type="job_created",
+        action="create_job",
+        resource_type="migration_job",
+        resource_id=str(job["id"]),
+        actor_id=created_by,
+        actor_role=actor_role,
+        details={"adapter_name": adapter_name, "mode": mode, "mapper_version": MAPPER_VERSION},
+    )
+    return dict(job)
+
+
+def get_job(conn: psycopg.Connection, job_id: UUID | str) -> dict[str, Any] | None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s", (str(job_id),))
+        row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def transition_job(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    to_status: str,
+    actor_id: UUID | str | None = None,
+    actor_role: str | None = None,
+    error_code: str | None = None,
+    extra_updates: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR UPDATE", (str(job_id),))
+        job = cur.fetchone()
+        if not job:
+            raise ValueError(f"Job not found: {job_id}")
+        from_status = job["status"]
+        allowed = ALLOWED_TRANSITIONS.get(from_status, set())
+        if to_status not in allowed:
+            raise IllegalStateTransitionError(
+                f"Illegal transition from '{from_status}' to '{to_status}'"
+            )
+        last_stable = from_status if to_status == "failed" else job["last_stable_status"]
+
+        sets = [
+            "status = %s",
+            "last_stable_status = %s",
+            "error_code = %s",
+            "updated_at = CURRENT_TIMESTAMP",
+        ]
+        params: list[Any] = [to_status, last_stable, error_code]
+
+        if extra_updates:
+            allowed_cols = {
+                "staged_data_hash",
+                "cutover_signoff_hash",
+                "current_batch_id",
+                "manifest_json",
+                "reconciliation_json",
+                "mapper_version",
+            }
+            for col, val in extra_updates.items():
+                if col not in allowed_cols:
+                    raise ValueError(f"Disallowed update column: {col}")
+                if col.endswith("_json"):
+                    sets.append(f"{col} = %s::jsonb")
+                else:
+                    sets.append(f"{col} = %s")
+                params.append(val)
+
+        params.append(str(job_id))
+        cur.execute(
+            f"UPDATE public.migration_jobs SET {', '.join(sets)} WHERE id = %s RETURNING *",
+            params,
+        )
+        updated = cur.fetchone()
+
+    write_staging_audit(
+        conn,
+        clinic_id=updated["clinic_id"],
+        job_id=updated["id"],
+        event_type="job_transition",
+        action=f"transition_{from_status}_to_{to_status}",
+        resource_type="migration_job",
+        resource_id=str(updated["id"]),
+        actor_id=actor_id,
+        actor_role=actor_role,
+        severity="error" if to_status == "failed" else "info",
+        details={
+            "from_status": from_status,
+            "to_status": to_status,
+            "error_code": error_code,
+        },
+    )
+    return dict(updated)
