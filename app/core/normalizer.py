@@ -459,6 +459,18 @@ def _unrecognized_unit_warning(display: str, val_str: str, raw_unit: str | None)
     }
 
 
+def _missing_vital_unit_warning(display: str, val_str: str) -> dict[str, str]:
+    return {
+        "category": "vitals",
+        "code": "missing_vital_unit",
+        "severity": "warning",
+        "raw_text": (
+            f"Unlabelled {display} (value={val_str}) has no unit; preserved raw value with "
+            f"unit=None for clinician review (no default unit assumed)."
+        ),
+    }
+
+
 def normalize_vital_to_si(
     measurement_type: str, raw_value: str, raw_unit: str | None
 ) -> list[dict[str, Any]]:
@@ -478,10 +490,17 @@ def normalize_vital_to_si(
         try:
             sys_val = float(parts[0].strip())
             dia_val = float(parts[1].strip())
-            bp_unit = "mmHg"
+            bp_unit: str | None
             bp_warning: dict[str, str] | None = None
-            if unit and unit not in {"mmhg", "mm[hg]"}:
-                bp_unit = raw_unit_clean or "mmHg"
+            bp_unit_missing = False
+            if not unit:
+                bp_unit = None
+                bp_unit_missing = True
+                bp_warning = _missing_vital_unit_warning("Blood pressure", val_str)
+            elif unit in {"mmhg", "mm[hg]"}:
+                bp_unit = "mmHg"
+            else:
+                bp_unit = raw_unit_clean
                 bp_warning = _unrecognized_unit_warning("Blood pressure", val_str, raw_unit)
             sys_item: dict[str, Any] = {
                 "code_system": "http://loinc.org",
@@ -491,7 +510,7 @@ def normalize_vital_to_si(
                 "value_numeric": round(sys_val, 2),
                 "unit": bp_unit,
                 "raw_value": val_str,
-                "raw_unit": raw_unit or "mmHg",
+                "raw_unit": raw_unit,
             }
             dia_item: dict[str, Any] = {
                 "code_system": "http://loinc.org",
@@ -501,8 +520,11 @@ def normalize_vital_to_si(
                 "value_numeric": round(dia_val, 2),
                 "unit": bp_unit,
                 "raw_value": val_str,
-                "raw_unit": raw_unit or "mmHg",
+                "raw_unit": raw_unit,
             }
+            if bp_unit_missing:
+                sys_item["unit_missing"] = True
+                dia_item["unit_missing"] = True
             if bp_warning:
                 sys_item["warning"] = bp_warning
             return [sys_item, dia_item]
@@ -690,34 +712,51 @@ def normalize_vital_to_si(
         return [item]
 
     loinc_map = {
-        "HR": ("8867-4", "Heart rate", "bpm"),
-        "HEART RATE": ("8867-4", "Heart rate", "bpm"),
-        "PULSE": ("8867-4", "Heart rate", "bpm"),
-        "BMI": ("39156-5", "Body mass index", "kg/m2"),
-        "BODY MASS INDEX": ("39156-5", "Body mass index", "kg/m2"),
-        "WAIST": ("8280-0", "Waist circumference", None),
-        "WAIST CIRCUMFERENCE": ("8280-0", "Waist circumference", None),
-        "SPO2": ("2708-6", "Oxygen saturation", "%"),
-        "O2 SAT": ("2708-6", "Oxygen saturation", "%"),
-        "OXYGEN SATURATION": ("2708-6", "Oxygen saturation", "%"),
-        "RR": ("9279-1", "Respiratory rate", "/min"),
-        "RESPIRATORY RATE": ("9279-1", "Respiratory rate", "/min"),
-        "SYSTOLIC_BP": ("8480-6", "Systolic blood pressure", "mmHg"),
-        "DIASTOLIC_BP": ("8462-4", "Diastolic blood pressure", "mmHg"),
-        "EGFR": ("33914-3", "eGFR", "mL/min/1.73m2"),
-        "FBG": ("1558-6", "Fasting blood glucose", "mmol/L"),
-        "FBS": ("1558-6", "Fasting blood glucose", "mmol/L"),
+        "HR": ("8867-4", "Heart rate"),
+        "HEART RATE": ("8867-4", "Heart rate"),
+        "PULSE": ("8867-4", "Heart rate"),
+        "BMI": ("39156-5", "Body mass index"),
+        "BODY MASS INDEX": ("39156-5", "Body mass index"),
+        "WAIST": ("8280-0", "Waist circumference"),
+        "WAIST CIRCUMFERENCE": ("8280-0", "Waist circumference"),
+        "SPO2": ("2708-6", "Oxygen saturation"),
+        "O2 SAT": ("2708-6", "Oxygen saturation"),
+        "OXYGEN SATURATION": ("2708-6", "Oxygen saturation"),
+        "RR": ("9279-1", "Respiratory rate"),
+        "RESPIRATORY RATE": ("9279-1", "Respiratory rate"),
+        "SYSTOLIC_BP": ("8480-6", "Systolic blood pressure"),
+        "DIASTOLIC_BP": ("8462-4", "Diastolic blood pressure"),
+        "EGFR": ("33914-3", "eGFR"),
+        "FBG": ("1558-6", "Fasting blood glucose"),
+        "FBS": ("1558-6", "Fasting blood glucose"),
     }
-    code, display, default_unit = loinc_map.get(mtype, ("", mtype or "Measurement", raw_unit or ""))
-    return [
-        {
-            "code_system": "http://loinc.org" if code else None,
-            "code_value": code or None,
+    if mtype in loinc_map:
+        code, display = loinc_map[mtype]
+        item = {
+            "code_system": "http://loinc.org",
+            "code_value": code,
             "code_display": display,
             "code_text": display,
             "value_numeric": num_val,
             "value_string": None if num_val is not None else val_str,
-            "unit": raw_unit or default_unit,
+            "unit": raw_unit_clean if unit else None,
+            "raw_value": val_str,
+            "raw_unit": raw_unit,
+        }
+        if not unit:
+            item["unit_missing"] = True
+            item["warning"] = _missing_vital_unit_warning(display, val_str)
+        return [item]
+
+    return [
+        {
+            "code_system": None,
+            "code_value": None,
+            "code_display": mtype or "Measurement",
+            "code_text": mtype or "Measurement",
+            "value_numeric": num_val,
+            "value_string": None if num_val is not None else val_str,
+            "unit": raw_unit_clean or "",
             "raw_value": val_str,
             "raw_unit": raw_unit,
         }

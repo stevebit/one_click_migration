@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import os
 import re
+import secrets as py_secrets
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -89,7 +90,11 @@ class KeyVaultSecretProvider(ABC):
         return enc, blind
 
     def get_staging_encryption_keys(
-        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
+        self,
+        clinic_slug: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        create_if_missing: bool = True,
     ) -> tuple[str, str]:
         """Return staging-scoped (staging_field_encryption_key, staging_blind_index_key).
 
@@ -202,7 +207,11 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
         return val
 
     def get_staging_encryption_keys(
-        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
+        self,
+        clinic_slug: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        create_if_missing: bool = True,
     ) -> tuple[str, str]:
         """Return a local staging-scoped key pair guaranteed distinct from the enclave clinic key.
 
@@ -370,6 +379,8 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
         self._clients_by_url: dict[str, _KeyVaultClientLike] = {}
         self._cache: dict[tuple[str, str], tuple[str, float]] = {}
         self._cache_ttl = max(0, int(cache_ttl_seconds))
+        self._lock = threading.Lock()
+        self._purged_secrets: set[tuple[str, str]] = set()
 
     @staticmethod
     def _validate_vault_url(url: str) -> None:
@@ -461,6 +472,121 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
             self._cache[cache_key] = (val, now + self._cache_ttl)
         return val
 
+    def _get_or_create_job_secret(
+        self,
+        logical_name: str,
+        *,
+        clinic_slug: str | None = None,
+        create_if_missing: bool = True,
+    ) -> str:
+        """Retrieve a per-job Key Vault secret; create it on confirmed 404 unless soft-deleted/purged."""
+        vault_url, secret_name = self._resolve_vault_and_secret_name(logical_name, clinic_slug)
+        cache_key = (vault_url, secret_name)
+        with self._lock:
+            if cache_key in self._purged_secrets:
+                raise SecretProviderError(f"staging_job_key_purged:{secret_name}")
+
+        now = time.monotonic()
+        if self._cache_ttl > 0 and cache_key in self._cache:
+            val, exp = self._cache[cache_key]
+            if now < exp:
+                return val
+
+        client = self._get_client(vault_url)
+        try:
+            secret = client.get_secret(secret_name)
+        except Exception as exc:
+            if not _is_secret_not_found_error(exc):
+                raise SecretProviderError(
+                    f"Key Vault secret retrieval failed for '{secret_name}': {type(exc).__name__}"
+                ) from exc
+
+            # Confirmed 404: never silently regenerate if the secret is soft-deleted in Key Vault.
+            get_deleted = getattr(client, "get_deleted_secret", None)
+            if callable(get_deleted):
+                try:
+                    get_deleted(secret_name)
+                except Exception as del_exc:
+                    if not _is_secret_not_found_error(del_exc):
+                        raise SecretProviderError(
+                            f"Key Vault deleted-secret check failed for '{secret_name}': {type(del_exc).__name__}"
+                        ) from del_exc
+                else:
+                    raise SecretProviderError(f"staging_job_key_soft_deleted:{secret_name}")
+
+            if not create_if_missing:
+                raise SecretProviderError(f"staging_job_key_not_found:{secret_name}") from exc
+
+            set_secret = getattr(client, "set_secret", None)
+            if not callable(set_secret):
+                raise SecretProviderError("key_vault_client_missing_set_secret") from exc
+
+            new_key_material = base64.b64encode(py_secrets.token_bytes(32)).decode("ascii")
+            try:
+                set_secret(secret_name, new_key_material)
+            except Exception as set_exc:
+                raise SecretProviderError(
+                    f"Key Vault secret creation failed for '{secret_name}': {type(set_exc).__name__}"
+                ) from set_exc
+
+            # Re-read so concurrent creators converge on the value stored in Key Vault.
+            try:
+                secret = client.get_secret(secret_name)
+            except Exception as read_exc:
+                raise SecretProviderError(
+                    f"Key Vault secret re-read failed for '{secret_name}': {type(read_exc).__name__}"
+                ) from read_exc
+
+        val = (getattr(secret, "value", None) or "").strip()
+        if not val:
+            raise SecretProviderError(f"Key Vault secret '{secret_name}' is empty.")
+
+        if self._cache_ttl > 0:
+            self._cache[cache_key] = (val, time.monotonic() + self._cache_ttl)
+        return val
+
+    def get_staging_encryption_keys(
+        self,
+        clinic_slug: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        create_if_missing: bool = True,
+    ) -> tuple[str, str]:
+        """Return staging-scoped keys in Azure Key Vault, auto-creating per-job keys on confirmed 404.
+
+        When job_id is None, preserves existing clinic-level staging secret lookup.
+        When job_id is set, stores both per-job field-encryption and blind-index secrets so Stage 6
+        delete_and_purge_staging_key and verify_staging_key_purged cover every created secret.
+        """
+        job_id_str = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
+        if not job_id_str:
+            return super().get_staging_encryption_keys(clinic_slug=clinic_slug, job_id=None)
+
+        enc_name, blind_name = staging_secret_names(job_id_str)
+        enc = self._get_or_create_job_secret(
+            enc_name, clinic_slug=clinic_slug, create_if_missing=create_if_missing
+        )
+        blind = self._get_or_create_job_secret(
+            blind_name, clinic_slug=clinic_slug, create_if_missing=create_if_missing
+        )
+
+        # Fail closed if the per-job staging key matches the clinic's live enclave key.
+        try:
+            enclave_enc = self.get_secret("field-encryption-key", clinic_slug=clinic_slug)
+        except SecretProviderError:
+            enclave_enc = None
+        if enclave_enc is not None and hmac.compare_digest(enc.strip(), enclave_enc.strip()):
+            raise SecretProviderError("staging_and_enclave_encryption_keys_must_be_distinct")
+
+        try:
+            enclave_blind = self.get_secret("blind-index-key", clinic_slug=clinic_slug)
+        except SecretProviderError:
+            enclave_blind = None
+        if enclave_blind is not None and hmac.compare_digest(blind.strip(), enclave_blind.strip()):
+            raise SecretProviderError("staging_and_enclave_blind_keys_must_be_distinct")
+
+        return enc, blind
+
     def invalidate(self, name: str | None = None, *, clinic_slug: str | None = None) -> None:
         if name is None:
             self._cache.clear()
@@ -513,6 +639,8 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
                         f"key_vault_purge_failed:{type(exc).__name__}"
                     ) from exc
             purged_secret_names.append(secret_name)
+            with self._lock:
+                self._purged_secrets.add((vault_url, secret_name))
 
         return {
             "requested": True,

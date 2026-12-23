@@ -163,6 +163,7 @@ def map_patient_chart(
     companion_loader,
     existing_patient_id: str | None = None,
     patient_key_override: str | None = None,
+    claimed_companions: dict[str, str] | None = None,
 ) -> MappedPatientBundle:
     """Deterministically map a ParsedPatientChart to Northstar FHIR R4 rows with strict safety overrides."""
     settings = get_settings()
@@ -1103,6 +1104,7 @@ def map_patient_chart(
         quarantined = False
         quarantine_reason: str | None = None
         missing_companion_path: str | None = None
+        shared_companion_conflict = False
         inline_extracted_path: str | None = None
 
         if rpt.get("inline_ref") and rpt["inline_ref"] in chart.extracted_media:
@@ -1126,10 +1128,34 @@ def map_patient_chart(
                 source_stem=Path(chart.source_file).stem,
             )
             if resolved:
-                bundle.referenced_companions.add(resolved)
-                raw_bytes = companion_loader(resolved)
-                blob_size = len(raw_bytes)
-                blob_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                prior_owner = claimed_companions.get(resolved) if claimed_companions is not None else None
+                if prior_owner is not None and prior_owner != patient_key:
+                    shared_companion_conflict = True
+                    missing_companion_path = rpt["media_path"]
+                    bundle.risk_score += 20
+                    bundle.risk_reasons.append("shared_companion_multiple_patients")
+                    bundle.warnings.append(
+                        {
+                            "category": "attachments",
+                            "code": "shared_companion_multiple_patients",
+                            "severity": "blocking",
+                            "source_path": f"{chart.source_file}/Reports[{idx}]",
+                            "raw_text": (
+                                f"Companion attachment '{resolved}' (referenced as '{rpt['media_path']}') "
+                                f"was already claimed by another patient (key={prior_owner}); refused to "
+                                f"attach to patient '{patient_key}' to prevent cross-patient leakage. "
+                                f"Requires clinician review."
+                            ),
+                        }
+                    )
+                    resolved = None
+                else:
+                    if claimed_companions is not None:
+                        claimed_companions[resolved] = patient_key
+                    bundle.referenced_companions.add(resolved)
+                    raw_bytes = companion_loader(resolved)
+                    blob_size = len(raw_bytes)
+                    blob_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             else:
                 missing_companion_path = rpt["media_path"]
                 bundle.risk_score += 15
@@ -1238,6 +1264,8 @@ def map_patient_chart(
         if missing_companion_path:
             doc_fhir["missingCompanionAttachment"] = True
             doc_fhir["expectedMediaPath"] = missing_companion_path
+        if shared_companion_conflict:
+            doc_fhir["sharedCompanionConflict"] = True
 
         report_class = (rpt.get("report_class") or "clinical-document")[:100]
         report_sub = (rpt.get("sub_class") or "")[:100] or None
@@ -1318,8 +1346,8 @@ def map_patient_chart(
                             "category": report_class,
                             "document_type": "tiff_pdf_viewing_derivative",
                             "document_subtype": report_sub,
-                            "document_date": ed.full_date.isoformat() if ed and ed.full_date else None,
-                            "receive_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                            "document_date": to_ontario_utc_timestamp(ed),
+                            "receive_date": to_ontario_utc_timestamp(rd),
                             "date_entered_in_emr": None,
                             "description": rpt.get("notes"),
                             "content_type": "application/pdf",

@@ -236,7 +236,9 @@ def resolve_duplicate_patient(
     if job["status"] not in {"awaiting_signoff", "failed"}:
         raise ValueError(f"invalid_job_status_for_duplicate_resolution:{job['status']}")
 
-    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
+    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(
+        conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True
+    )
     email_cleared = False
     skipped_records = 0
 
@@ -428,7 +430,9 @@ def accept_failed_patient(
     if job["status"] not in {"awaiting_signoff", "failed"}:
         raise ValueError(f"invalid_job_status_for_accept_failed:{job['status']}")
 
-    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
+    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(
+        conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True
+    )
 
     with conn.cursor() as cur:
         cur.execute(

@@ -1092,7 +1092,8 @@ def parse_cds_patient_xml(
                 elif cname == "BloodPressure":
                     sys_bp = _child_text(child, "SystolicBP")
                     dia_bp = _child_text(child, "DiastolicBP")
-                    bp_unit = _child_text(child, "BPUnit") or "mmHg"
+                    # Do NOT silently assume 'mmHg' when <BPUnit> is missing.
+                    bp_unit = _child_text(child, "BPUnit")
                     if sys_bp and dia_bp:
                         chart.measurements.append(
                             {
@@ -1148,7 +1149,8 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "BMI",
                                 "value": val,
-                                "unit": "kg/m2",
+                                # Do NOT silently assume 'kg/m2' when unit element is missing.
+                                "unit": _child_text(child, "BMIUnit") or _child_text(child, "Unit"),
                                 "date": dt,
                                 "notes": notes,
                             }
@@ -1175,7 +1177,8 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "HR",
                                 "value": val,
-                                "unit": "bpm",
+                                # Do NOT silently assume 'bpm' when unit element is missing.
+                                "unit": _child_text(child, "HeartRateUnit") or _child_text(child, "Unit"),
                                 "date": dt,
                                 "notes": notes,
                             }
@@ -1188,7 +1191,8 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "SPO2",
                                 "value": val,
-                                "unit": "%",
+                                # Do NOT silently assume '%' when unit element is missing.
+                                "unit": _child_text(child, "OxygenSaturationUnit") or _child_text(child, "Unit"),
                                 "date": dt,
                                 "notes": notes,
                             }
@@ -1201,7 +1205,8 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "RR",
                                 "value": val,
-                                "unit": "/min",
+                                # Do NOT silently assume '/min' when unit element is missing.
+                                "unit": _child_text(child, "RespiratoryRateUnit") or _child_text(child, "Unit"),
                                 "date": dt,
                                 "notes": notes,
                             }

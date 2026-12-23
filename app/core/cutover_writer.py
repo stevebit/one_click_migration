@@ -174,7 +174,10 @@ def run_cutover_preflight(
 
     # 2. Verify active enclave & per-job staging encryption keys round-trip and are strictly distinct
     stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(
-        clinic_slug=clinic_meta["slug"], job_id=job_id
+        clinic_slug=clinic_meta["slug"],
+        job_id=job_id,
+        allow_legacy_fallback=True,
+        conn=staging_c,
     )
     try:
         stg_encryptor.assert_distinct_key(encryptor)
@@ -380,7 +383,10 @@ def execute_cutover(
     clinic_meta = get_clinic_enclave_meta(staging_c, job_initial["clinic_id"])
     enclave_encryptor = encryptor or FieldEncryptor.for_clinic(clinic_slug=clinic_meta["slug"])
     stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(
-        clinic_slug=clinic_meta["slug"], job_id=job_id
+        clinic_slug=clinic_meta["slug"],
+        job_id=job_id,
+        allow_legacy_fallback=True,
+        conn=staging_c,
     )
     resolved_enclave_storage, enclave_container = get_enclave_storage(
         clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]
@@ -988,7 +994,11 @@ def rollback_batch(
 
         clinic_meta = get_clinic_enclave_meta(staging_c, job["clinic_id"])
         stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(
-            clinic_slug=clinic_meta["slug"], job_id=job_id
+            clinic_slug=clinic_meta["slug"],
+            job_id=job_id,
+            allow_legacy_fallback=True,
+            read_only=True,
+            conn=staging_c,
         )
         resolved_enclave_storage, enclave_container = get_enclave_storage(
             clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]

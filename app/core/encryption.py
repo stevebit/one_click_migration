@@ -10,6 +10,7 @@ import os
 import re
 from typing import Any
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.config import get_settings
@@ -57,6 +58,8 @@ class FieldEncryptor:
         *,
         key_scope: str = "enclave",
         job_id: str | None = None,
+        read_only: bool = False,
+        legacy_fallback: "FieldEncryptor | None" = None,
     ) -> None:
         if key_material is None or blind_key_material is None:
             from app.core.secrets import get_secret_provider
@@ -70,6 +73,8 @@ class FieldEncryptor:
         self._aesgcm = AESGCM(self._key)
         self.key_scope = key_scope
         self.job_id = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
+        self._read_only = bool(read_only)
+        self._legacy_fallback = legacy_fallback
 
     @property
     def key_fingerprint(self) -> str:
@@ -120,6 +125,24 @@ class FieldEncryptor:
         """Explicit alias for for_clinic_id(): builds the live enclave clinic FieldEncryptor."""
         return cls.for_clinic_id(conn, clinic_id, secret_provider=secret_provider)
 
+    @staticmethod
+    def _is_job_staging_purged(conn, job_id_str: str | None) -> bool:
+        """Return True if the job has a Stage 6 destruction record or is already wiped."""
+        if conn is None or not job_id_str:
+            return False
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT (
+                    EXISTS (SELECT 1 FROM public.migration_destruction_records WHERE job_id = %s)
+                    OR EXISTS (SELECT 1 FROM public.migration_jobs WHERE id = %s AND status = 'wiped')
+                ) AS is_purged
+                """,
+                (job_id_str, job_id_str),
+            )
+            row = cur.fetchone()
+        return bool(row and row["is_purged"])
+
     @classmethod
     def for_staging(
         cls,
@@ -127,24 +150,91 @@ class FieldEncryptor:
         *,
         job_id: Any = None,
         secret_provider=None,
+        allow_legacy_fallback: bool = False,
+        read_only: bool = False,
+        conn=None,
     ) -> "FieldEncryptor":
         """Build a staging-scoped FieldEncryptor strictly separate from the live enclave clinic key.
 
         Pass job_id for per-job key isolation so Stage 6 key purge for Job A never breaks
         concurrent or other jobs for the same clinic.
+
+        When ``allow_legacy_fallback=True`` (for reading jobs that may have been staged under the
+        legacy clinic-level staging key before per-job keys were introduced), decryption falls back
+        to the legacy clinic-level key ONLY on authentication failure (InvalidTag) or when the
+        per-job secret does not exist in Key Vault, and NEVER if the job has been purged/wiped.
+        All new writes still use the per-job key.
         """
-        from app.core.secrets import get_secret_provider
+        from app.core.secrets import SecretProviderError, get_secret_provider
 
         job_id_str = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
         provider = secret_provider or get_secret_provider()
-        enc_key, blind_key = provider.get_staging_encryption_keys(
-            clinic_slug=clinic_slug, job_id=job_id_str
-        )
+
+        if not allow_legacy_fallback or not job_id_str:
+            enc_key, blind_key = provider.get_staging_encryption_keys(
+                clinic_slug=clinic_slug, job_id=job_id_str
+            )
+            return cls(
+                key_material=enc_key,
+                blind_key_material=blind_key,
+                key_scope="staging",
+                job_id=job_id_str,
+                read_only=read_only,
+            )
+
+        if cls._is_job_staging_purged(conn, job_id_str):
+            raise SecretProviderError(f"staging_job_key_purged:{job_id_str}")
+
+        def _build_legacy_reader() -> "FieldEncryptor | None":
+            try:
+                leg_enc, leg_blind = provider.get_staging_encryption_keys(
+                    clinic_slug=clinic_slug, job_id=None
+                )
+            except SecretProviderError:
+                return None
+            return cls(
+                key_material=leg_enc,
+                blind_key_material=leg_blind,
+                key_scope="staging_legacy",
+                job_id=None,
+                read_only=True,
+            )
+
+        try:
+            enc_key, blind_key = provider.get_staging_encryption_keys(
+                clinic_slug=clinic_slug, job_id=job_id_str, create_if_missing=False
+            )
+        except SecretProviderError as exc:
+            # Never fall back when the job key was purged, soft-deleted, or on non-404 vault errors.
+            if not str(exc).startswith("staging_job_key_not_found:"):
+                raise
+            legacy_reader = _build_legacy_reader()
+            if legacy_reader is None:
+                raise
+            if read_only:
+                return legacy_reader
+            # Read+write caller on a legacy Azure job: create per-job key for new writes while
+            # keeping the legacy clinic-level key as read-only fallback for pre-existing rows.
+            enc_key, blind_key = provider.get_staging_encryption_keys(
+                clinic_slug=clinic_slug, job_id=job_id_str, create_if_missing=True
+            )
+            return cls(
+                key_material=enc_key,
+                blind_key_material=blind_key,
+                key_scope="staging",
+                job_id=job_id_str,
+                read_only=False,
+                legacy_fallback=legacy_reader,
+            )
+
+        legacy_reader = _build_legacy_reader()
         return cls(
             key_material=enc_key,
             blind_key_material=blind_key,
             key_scope="staging",
             job_id=job_id_str,
+            read_only=read_only,
+            legacy_fallback=legacy_reader,
         )
 
     @classmethod
@@ -155,10 +245,19 @@ class FieldEncryptor:
         *,
         job_id: Any = None,
         secret_provider=None,
+        allow_legacy_fallback: bool = False,
+        read_only: bool = False,
     ) -> "FieldEncryptor":
         """Resolve clinic_slug from migration_clinics and build a staging-scoped FieldEncryptor."""
         clinic_slug = cls._resolve_clinic_slug(conn, clinic_id)
-        return cls.for_staging(clinic_slug=clinic_slug, job_id=job_id, secret_provider=secret_provider)
+        return cls.for_staging(
+            clinic_slug=clinic_slug,
+            job_id=job_id,
+            secret_provider=secret_provider,
+            allow_legacy_fallback=allow_legacy_fallback,
+            read_only=read_only,
+            conn=conn,
+        )
 
     @classmethod
     def for_staging_job(
@@ -177,6 +276,8 @@ class FieldEncryptor:
         )
 
     def encrypt_str(self, plaintext: str | None) -> str | None:
+        if self._read_only:
+            raise RuntimeError("cannot_encrypt_with_read_only_encryptor")
         if plaintext is None:
             return None
         if plaintext.startswith(ENC_PREFIX):
@@ -193,7 +294,12 @@ class FieldEncryptor:
             raise ValueError("Ciphertext missing enc:v1: prefix")
         raw = base64.urlsafe_b64decode(ciphertext[len(ENC_PREFIX) :].encode("ascii"))
         nonce, ct = raw[:12], raw[12:]
-        pt = self._aesgcm.decrypt(nonce, ct, None)
+        try:
+            pt = self._aesgcm.decrypt(nonce, ct, None)
+        except InvalidTag:
+            if self._legacy_fallback is not None:
+                return self._legacy_fallback.decrypt_str(ciphertext)
+            raise
         return pt.decode("utf-8")
 
     def encrypt_json(self, obj: Any) -> str:

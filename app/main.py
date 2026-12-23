@@ -1360,7 +1360,9 @@ def ui_job_detail(
             # Never instantiate or decrypt staging PHI for non-clinical roles (and skip on wiped/empty jobs).
             encryptor: FieldEncryptor | None = None
             if allow_phi and (warning_rows or suggestion_rows):
-                encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
+                encryptor = FieldEncryptor.for_staging_clinic_id(
+                    conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True, read_only=True
+                )
 
             warnings = [
                 {
@@ -1525,7 +1527,9 @@ def ui_sample_chart_comparison(
             if not pat:
                 raise HTTPException(status_code=404, detail="patient_not_found")
             pat_dict = dict(pat)
-            encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
+            encryptor = FieldEncryptor.for_staging_clinic_id(
+                conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True, read_only=True
+            )
             enclave_encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
             cur.execute(
                 """

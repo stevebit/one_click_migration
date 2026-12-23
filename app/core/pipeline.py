@@ -705,6 +705,7 @@ def _run_dry_run_pipeline_locked(
                             break
 
                     referenced_companions: set[str] = set()
+                    claimed_companions: dict[str, str] = {}
 
                     # Stage 2 & 3: Stream one patient XML at a time (never hold entire clinic in RAM)
                     for member in xml_members:
@@ -917,6 +918,7 @@ def _run_dry_run_pipeline_locked(
                             companion_loader=lambda name: zf.read(name),
                             existing_patient_id=existing_uuid,
                             patient_key_override=effective_patient_key if colliding_prior is not None else None,
+                            claimed_companions=claimed_companions,
                         )
                         referenced_companions.update(bundle.referenced_companions)
                         seen_patient_keys.add(bundle.patient_key)
@@ -1010,11 +1012,18 @@ def _run_dry_run_pipeline_locked(
                             source_dir=member_dir_opt,
                             source_stem=Path(member.filename).stem,
                         )
-                        if clinic_pdf_member and clinic_pdf_member in referenced_companions:
+                        if clinic_pdf_member and (
+                            clinic_pdf_member in referenced_companions
+                            or (
+                                clinic_pdf_member in claimed_companions
+                                and claimed_companions[clinic_pdf_member] != bundle.patient_key
+                            )
+                        ):
                             # Never share a single clinic chart PDF across two colliding patients
                             clinic_pdf_member = None
                         if clinic_pdf_member:
                             referenced_companions.add(clinic_pdf_member)
+                            claimed_companions[clinic_pdf_member] = bundle.patient_key
                             raw_clinic_pdf = zf.read(clinic_pdf_member)
                             pdf_val = validate_attachment_bytes(
                                 raw_clinic_pdf,

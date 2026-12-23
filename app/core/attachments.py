@@ -141,7 +141,35 @@ def extract_inline_base64_media(
 
 
 def normalize_attachment_path(raw_path: str) -> str:
-    return raw_path.replace("\\", "/").lstrip("./").strip()
+    s = raw_path.replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.lstrip("/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.strip()
+
+
+SHARED_ASSET_FOLDER_NAMES = frozenset(
+    {
+        "attachments",
+        "attachment",
+        "shared",
+        "shared_assets",
+        "sharedassets",
+        "assets",
+        "documents",
+        "docs",
+        "reports",
+        "imaging",
+        "images",
+        "media",
+        "scans",
+        "files",
+        "pdf",
+        "pdfs",
+    }
+)
 
 
 _PATIENT_FOLDER_ID_RE = re.compile(
@@ -395,8 +423,21 @@ def resolve_companion_file(
             if pc in zip_member_index and not _in_other_patient_dir(pc):
                 return zip_member_index[pc]
 
+    def _is_in_allowed_shared_asset_folder(member_key: str) -> bool:
+        """Return True only if every relative subfolder below source_dir (or its ancestor) is a known shared asset folder."""
+        ancestors = _all_ancestor_dirs(member_key)
+        if not ancestors:
+            return False
+        rel_segments: list[str] = []
+        for anc in ancestors:
+            if anc == dir_norm or dir_norm.startswith(f"{anc}/"):
+                continue
+            rel_segments.append(Path(anc).name.lower())
+        return bool(rel_segments) and all(seg in SHARED_ASSET_FOLDER_NAMES for seg in rel_segments)
+
     # 3. Bare-basename fallback ONLY inside genuinely unowned shared asset folders
-    #    (never into other_patient_dirs, XML-containing dirs, or patient-ID-named folders; fail closed on ambiguity).
+    #    (never into other_patient_dirs, XML-containing dirs, patient-ID-named folders,
+    #    or arbitrary/name-based folders outside SHARED_ASSET_FOLDER_NAMES; fail closed on ambiguity).
     if "/" not in low:
         if _has_other_patient_basename_collision():
             return None
@@ -409,6 +450,7 @@ def resolve_companion_file(
             and not _in_other_patient_dir(k)
             and not _in_own_dedicated_dir(k)
             and not _looks_like_unowned_patient_dir(k)
+            and _is_in_allowed_shared_asset_folder(k)
             and Path(k).name.lower() == base
         ]
         if len(shared_asset_matches) == 1:
@@ -427,6 +469,7 @@ def resolve_companion_file(
                 and not _in_other_patient_dir(k)
                 and not _in_own_dedicated_dir(k)
                 and not _looks_like_unowned_patient_dir(k)
+                and _is_in_allowed_shared_asset_folder(k)
                 and Path(k).name.lower() == pref
             ]
             if len(shared_pref_matches) == 1:
