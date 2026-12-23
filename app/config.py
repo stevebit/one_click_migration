@@ -37,8 +37,15 @@ class Settings(BaseSettings):
     )
     storage_backend: Literal["azure", "local_fs"] = Field(default="azure", alias="STORAGE_BACKEND")
     local_storage_dir: str = Field(default="/tmp/one_click_migration_blobs", alias="LOCAL_STORAGE_DIR")
+    scratch_dir: str = Field(default="/tmp/one_click_migration_scratch", alias="SCRATCH_DIR")
     staging_container: str = Field(default="migration-staging", alias="STAGING_CONTAINER")
     enclave_container: str = Field(default="clinic-enclave", alias="ENCLAVE_CONTAINER")
+
+    # Auth hardening settings
+    max_failed_login_attempts: int = Field(default=5, alias="MAX_FAILED_LOGIN_ATTEMPTS")
+    login_lockout_seconds: int = Field(default=900, alias="LOGIN_LOCKOUT_SECONDS")
+    session_idle_timeout_seconds: int = Field(default=1800, alias="SESSION_IDLE_TIMEOUT_SECONDS")
+    min_password_length: int = Field(default=12, alias="MIN_PASSWORD_LENGTH")
 
     field_encryption_key: str = Field(default=LOCAL_DEFAULT_ENC_KEY, alias="FIELD_ENCRYPTION_KEY")
     blind_index_key: str = Field(default=LOCAL_DEFAULT_BLIND_KEY, alias="BLIND_INDEX_KEY")
@@ -46,6 +53,18 @@ class Settings(BaseSettings):
 
     malware_scanner_backend: Literal["stub_local", "clamav", "defender"] = Field(
         default="stub_local", alias="MALWARE_SCANNER_BACKEND"
+    )
+    clamav_host: str = Field(default="clamav", alias="CLAMAV_HOST")
+    clamav_port: int = Field(default=3310, alias="CLAMAV_PORT")
+    clamav_timeout_seconds: float = Field(default=120.0, alias="CLAMAV_TIMEOUT_SECONDS")
+
+    secret_provider_backend: Literal["local_env", "azure_key_vault"] = Field(
+        default="local_env", alias="SECRET_PROVIDER_BACKEND"
+    )
+    azure_key_vault_url: str = Field(default="", alias="AZURE_KEY_VAULT_URL")
+    azure_key_vault_url_template: str = Field(default="", alias="AZURE_KEY_VAULT_URL_TEMPLATE")
+    azure_key_vault_platform_slug: str = Field(
+        default="platform", alias="AZURE_KEY_VAULT_PLATFORM_SLUG"
     )
 
     # Zip / attachment safety limits
@@ -76,18 +95,50 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Refusing to start outside local mode with local_fs storage backend."
                 )
-            if self.field_encryption_key == LOCAL_DEFAULT_ENC_KEY:
+            if self.secret_provider_backend == "local_env":
+                if self.field_encryption_key == LOCAL_DEFAULT_ENC_KEY:
+                    raise ValueError(
+                        "Refusing to start outside local mode with local_env secret provider and default local FIELD_ENCRYPTION_KEY."
+                    )
+                if self.blind_index_key == LOCAL_DEFAULT_BLIND_KEY:
+                    raise ValueError(
+                        "Refusing to start outside local mode with local_env secret provider and default local BLIND_INDEX_KEY."
+                    )
+                if self.auth_secret_key == LOCAL_DEFAULT_AUTH_SECRET:
+                    raise ValueError(
+                        "Refusing to start outside local mode with local_env secret provider and default local AUTH_SECRET_KEY."
+                    )
                 raise ValueError(
-                    "Refusing to start outside local mode with default local FIELD_ENCRYPTION_KEY."
+                    "Refusing to start outside local mode with local_env secret provider; configure azure_key_vault."
                 )
-            if self.blind_index_key == LOCAL_DEFAULT_BLIND_KEY:
-                raise ValueError(
-                    "Refusing to start outside local mode with default local BLIND_INDEX_KEY."
-                )
-            if self.auth_secret_key == LOCAL_DEFAULT_AUTH_SECRET:
-                raise ValueError(
-                    "Refusing to start outside local mode with default local AUTH_SECRET_KEY."
-                )
+
+            if self.secret_provider_backend == "azure_key_vault":
+                kv_url = self.azure_key_vault_url.strip()
+                kv_tpl = self.azure_key_vault_url_template.strip()
+                if not kv_url and not kv_tpl:
+                    raise ValueError(
+                        "Refusing to start outside local mode without an https:// AZURE_KEY_VAULT_URL or AZURE_KEY_VAULT_URL_TEMPLATE."
+                    )
+                if kv_url and (
+                    not kv_url.lower().startswith("https://")
+                    or ".vault.azure." not in kv_url.lower()
+                ):
+                    raise ValueError(
+                        "Refusing to start outside local mode with invalid AZURE_KEY_VAULT_URL (must be https://*.vault.azure.*)."
+                    )
+                if kv_tpl and (
+                    not kv_tpl.lower().startswith("https://")
+                    or ".vault.azure." not in kv_tpl.lower()
+                ):
+                    raise ValueError(
+                        "Refusing to start outside local mode with invalid AZURE_KEY_VAULT_URL_TEMPLATE (must be https://*.vault.azure.*)."
+                    )
+                if kv_tpl and not kv_url and "{clinic_slug}" in kv_tpl and not self.azure_key_vault_platform_slug.strip():
+                    raise ValueError(
+                        "Refusing to start outside local mode with AZURE_KEY_VAULT_URL_TEMPLATE and empty AZURE_KEY_VAULT_PLATFORM_SLUG without AZURE_KEY_VAULT_URL."
+                    )
+                # Note: encryption/blind-index/auth secrets are loaded from Azure Key Vault at runtime,
+                # so plaintext env-var keys are intentionally NOT required in azure_key_vault mode.
             if "devstoreaccount1" in self.azure_storage_connection_string:
                 raise ValueError(
                     "Refusing to start outside local mode with Azurite default credentials."
@@ -102,3 +153,9 @@ def get_settings() -> Settings:
 
 def reset_settings_cache() -> None:
     get_settings.cache_clear()
+    try:
+        from app.core.secrets import reset_secret_provider_cache
+
+        reset_secret_provider_cache()
+    except Exception:
+        pass

@@ -32,10 +32,40 @@ class FieldEncryptor:
     """Clinic-scoped AES-256-GCM encryptor using Northstar's enc:v1: wire format."""
 
     def __init__(self, key_material: str | None = None, blind_key_material: str | None = None) -> None:
-        settings = get_settings()
-        self._key = _derive_32_byte_key(key_material or settings.field_encryption_key)
-        self._blind_key = _derive_32_byte_key(blind_key_material or settings.blind_index_key)
+        if key_material is None or blind_key_material is None:
+            from app.core.secrets import get_secret_provider
+
+            provider = get_secret_provider()
+            default_enc, default_blind = provider.get_clinic_encryption_keys(clinic_slug=None)
+            key_material = key_material or default_enc
+            blind_key_material = blind_key_material or default_blind
+        self._key = _derive_32_byte_key(key_material)
+        self._blind_key = _derive_32_byte_key(blind_key_material)
         self._aesgcm = AESGCM(self._key)
+
+    @classmethod
+    def for_clinic(cls, clinic_slug: str | None = None, secret_provider=None) -> "FieldEncryptor":
+        """Build a clinic-scoped FieldEncryptor using KeyVaultSecretProvider (Azure KV or local env)."""
+        from app.core.secrets import get_secret_provider
+
+        provider = secret_provider or get_secret_provider()
+        enc_key, blind_key = provider.get_clinic_encryption_keys(clinic_slug=clinic_slug)
+        return cls(key_material=enc_key, blind_key_material=blind_key)
+
+    @classmethod
+    def for_clinic_id(cls, conn, clinic_id, secret_provider=None) -> "FieldEncryptor":
+        """Resolve clinic_slug from migration_clinics and build a clinic-scoped FieldEncryptor."""
+        clinic_slug: str | None = None
+        if conn is not None and clinic_id is not None:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT slug, enclave_identifier FROM public.migration_clinics WHERE id = %s",
+                    (str(clinic_id),),
+                )
+                row = cur.fetchone()
+            if row:
+                clinic_slug = row["slug"] or row["enclave_identifier"]
+        return cls.for_clinic(clinic_slug=clinic_slug, secret_provider=secret_provider)
 
     def encrypt_str(self, plaintext: str | None) -> str | None:
         if plaintext is None:

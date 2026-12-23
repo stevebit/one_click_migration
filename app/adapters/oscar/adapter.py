@@ -13,7 +13,7 @@ class OscarAdapter(EMRAdapter):
     market_share_note = "19.1% of Ontario clinicians"
 
     def normalize_chart_quirks(self, chart: ParsedPatientChart) -> ParsedPatientChart:
-        # OSCAR measurement type codes (e.g., WT, HT, BP, A1C, EGFR, NOSK)
+        # OSCAR measurement type codes (e.g., WT, HT, BP, A1C, EGFR, WAIS, O2, PULSE)
         alias_map = {
             "WT": "WT",
             "HT": "HT",
@@ -22,14 +22,23 @@ class OscarAdapter(EMRAdapter):
             "EGFR": "EGFR",
             "TEMP": "TEMP",
             "HR": "HR",
+            "PULSE": "HR",
+            "WAIS": "WAIST",
+            "WAIST": "WAIST",
+            "O2": "SPO2",
+            "O2SAT": "SPO2",
+            "SPO2": "SPO2",
+            "BMI": "BMI",
+            "FBG": "FBG",
+            "FBS": "FBS",
         }
         for msr in chart.measurements:
             t = (msr.get("type") or "").strip().upper()
             if t in alias_map:
                 msr["type"] = alias_map[t]
-        # OSCAR often marks discontinued meds with status='archived'
+        # OSCAR often marks discontinued meds with status='archived' / 'deleted' / 'inactive'
         for med in chart.medications:
-            if (med.get("status") or "").strip().lower() == "archived":
+            if (med.get("status") or "").strip().lower() in {"archived", "deleted", "inactive"}:
                 med["past_med"] = "Y"
         return chart
 

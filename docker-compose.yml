@@ -3,12 +3,14 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: migration_user
-      POSTGRES_PASSWORD: migration_local_password
+      POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:-migration_local_password}
       POSTGRES_DB: migration_staging
+      MIGRATION_APP_PASSWORD: ${MIGRATION_APP_PASSWORD:-migration_app_local_password}
     ports:
       - "5433:5432"
     volumes:
       - ./app/db/schema/staging/001_staging_schema.sql:/docker-entrypoint-initdb.d/001_staging_schema.sql:ro
+      - ./app/db/init/099_init_staging_roles.sh:/docker-entrypoint-initdb.d/099_init_staging_roles.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U migration_user -d migration_staging"]
       interval: 3s
@@ -19,13 +21,15 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: enclave_user
-      POSTGRES_PASSWORD: enclave_local_password
+      POSTGRES_PASSWORD: ${ENCLAVE_POSTGRES_PASSWORD:-enclave_local_password}
       POSTGRES_DB: clinic_enclave
+      ENCLAVE_APP_PASSWORD: ${ENCLAVE_APP_PASSWORD:-enclave_app_local_password}
     ports:
       - "5434:5432"
     volumes:
       - ./app/db/schema/target/northstar_staging_chart_subset.sql:/docker-entrypoint-initdb.d/001_northstar_staging_chart_subset.sql:ro
       - ./app/db/schema/target/required_enclave_overlay.sql:/docker-entrypoint-initdb.d/002_required_enclave_overlay.sql:ro
+      - ./app/db/init/099_init_enclave_roles.sh:/docker-entrypoint-initdb.d/099_init_enclave_roles.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U enclave_user -d clinic_enclave"]
       interval: 3s
@@ -38,6 +42,19 @@ services:
     ports:
       - "10000:10000"
 
+  clamav:
+    build: ./docker/clamav
+    ports:
+      - "3310:3310"
+    volumes:
+      - clamav_db:/var/lib/clamav
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'zPING\\0' | nc -w 3 127.0.0.1 3310 | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      start_period: 120s
+      retries: 20
+
   web:
     build: .
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
@@ -45,13 +62,15 @@ services:
       - "8000:8000"
     environment:
       APP_ENV: local
-      STAGING_DATABASE_URL: postgresql://migration_user:migration_local_password@staging-db:5432/migration_staging
-      ENCLAVE_DATABASE_URL: postgresql://enclave_user:enclave_local_password@enclave-db:5432/clinic_enclave
+      STAGING_DATABASE_URL: postgresql://migration_app:${MIGRATION_APP_PASSWORD:-migration_app_local_password}@staging-db:5432/migration_staging
+      ENCLAVE_DATABASE_URL: postgresql://enclave_app:${ENCLAVE_APP_PASSWORD:-enclave_app_local_password}@enclave-db:5432/clinic_enclave
       AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
       FIELD_ENCRYPTION_KEY: bG9jYWxfZGV2X2ZpZWxkX2VuY3J5cHRpb25fa2V5XzM=
       BLIND_INDEX_KEY: bG9jYWxfZGV2X2JsaW5kX2luZGV4X2tleV8zMl9ieXQ=
       AUTH_SECRET_KEY: local-dev-auth-secret-change-in-prod
-      MALWARE_SCANNER_BACKEND: stub_local
+      MALWARE_SCANNER_BACKEND: clamav
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
     depends_on:
       staging-db:
         condition: service_healthy
@@ -59,19 +78,24 @@ services:
         condition: service_healthy
       azurite:
         condition: service_started
+      clamav:
+        condition: service_healthy
 
   worker:
     build: .
     command: python -m app.worker
+    stop_grace_period: 30s
     environment:
       APP_ENV: local
-      STAGING_DATABASE_URL: postgresql://migration_user:migration_local_password@staging-db:5432/migration_staging
-      ENCLAVE_DATABASE_URL: postgresql://enclave_user:enclave_local_password@enclave-db:5432/clinic_enclave
+      STAGING_DATABASE_URL: postgresql://migration_app:${MIGRATION_APP_PASSWORD:-migration_app_local_password}@staging-db:5432/migration_staging
+      ENCLAVE_DATABASE_URL: postgresql://enclave_app:${ENCLAVE_APP_PASSWORD:-enclave_app_local_password}@enclave-db:5432/clinic_enclave
       AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
       FIELD_ENCRYPTION_KEY: bG9jYWxfZGV2X2ZpZWxkX2VuY3J5cHRpb25fa2V5XzM=
       BLIND_INDEX_KEY: bG9jYWxfZGV2X2JsaW5kX2luZGV4X2tleV8zMl9ieXQ=
       AUTH_SECRET_KEY: local-dev-auth-secret-change-in-prod
-      MALWARE_SCANNER_BACKEND: stub_local
+      MALWARE_SCANNER_BACKEND: clamav
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
     depends_on:
       staging-db:
         condition: service_healthy
@@ -79,3 +103,8 @@ services:
         condition: service_healthy
       azurite:
         condition: service_started
+      clamav:
+        condition: service_healthy
+
+volumes:
+  clamav_db:

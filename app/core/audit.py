@@ -52,6 +52,21 @@ ALLOWED_DETAIL_KEYS = frozenset(
         "suggestion_status",
         "source_system",
         "reason_code",
+        "resolution",
+        "skipped_records",
+        "warnings_resolved",
+        "email_cleared",
+        "previous_parse_status",
+        "new_parse_status",
+        "accepted_failed_count",
+        "enable_ai_suggestions",
+        "enclave_identifier",
+        "lockout_seconds",
+        "failed_attempts",
+        "auth_failure_reason",
+        "idle_timeout_seconds",
+        "upload_method",
+        "blob_path",
     }
 )
 

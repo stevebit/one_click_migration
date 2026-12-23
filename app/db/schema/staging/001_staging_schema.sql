@@ -19,8 +19,24 @@ CREATE TABLE IF NOT EXISTS public.migration_users (
     role text NOT NULL CHECK (role IN ('clinic_uploader', 'clinic_clinician', 'northstar_operator')),
     password_hash text NOT NULL,
     active boolean DEFAULT true NOT NULL,
+    failed_login_attempts integer DEFAULT 0 NOT NULL,
+    locked_until timestamp with time zone,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
 );
+
+-- Server-side session & CSRF token store supporting real revocation on logout and idle timeout.
+CREATE TABLE IF NOT EXISTS public.migration_sessions (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES public.migration_users(id) ON DELETE CASCADE,
+    csrf_token text NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    last_activity_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone
+);
+
+CREATE INDEX IF NOT EXISTS idx_migration_sessions_user ON public.migration_sessions (user_id);
+CREATE INDEX IF NOT EXISTS idx_migration_sessions_expires ON public.migration_sessions (expires_at);
 
 CREATE TABLE IF NOT EXISTS public.migration_jobs (
     id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
@@ -30,6 +46,7 @@ CREATE TABLE IF NOT EXISTS public.migration_jobs (
     status text NOT NULL DEFAULT 'uploaded' CHECK (
         status IN (
             'uploaded',
+            'queued_dry_run',
             'scanned',
             'parsed',
             'mapped',
@@ -45,6 +62,7 @@ CREATE TABLE IF NOT EXISTS public.migration_jobs (
         )
     ),
     last_stable_status text,
+    enable_ai_suggestions boolean DEFAULT false NOT NULL,
     mapper_version text NOT NULL,
     staged_data_hash text,
     cutover_signoff_hash text,
@@ -109,8 +127,10 @@ CREATE TABLE IF NOT EXISTS public.migration_upload_sessions (
     clinic_id uuid NOT NULL REFERENCES public.migration_clinics(id) ON DELETE CASCADE,
     file_role text NOT NULL,
     original_filename text NOT NULL,
-    total_chunks integer NOT NULL,
+    total_chunks integer DEFAULT 0 NOT NULL,
     received_chunks jsonb DEFAULT '[]'::jsonb NOT NULL,
+    received_bytes bigint DEFAULT 0 NOT NULL,
+    storage_path text,
     status text NOT NULL DEFAULT 'in_progress' CHECK (status IN ('in_progress', 'completed', 'aborted')),
     created_by uuid REFERENCES public.migration_users(id),
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
@@ -265,3 +285,29 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_clinic_job ON public.audit_logs (clinic_id, job_id);
+
+-- Enforce append-only immutability on audit_logs at trigger level (blocks UPDATE, DELETE, and TRUNCATE even for superuser/table owner).
+CREATE OR REPLACE FUNCTION public.prevent_audit_logs_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'audit_logs is append-only; UPDATE, DELETE, and TRUNCATE are prohibited'
+        USING ERRCODE = '42501';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_audit_logs_append_only ON public.audit_logs;
+CREATE TRIGGER trg_audit_logs_append_only
+    BEFORE UPDATE OR DELETE ON public.audit_logs
+    FOR EACH ROW
+    EXECUTE FUNCTION public.prevent_audit_logs_mutation();
+
+DROP TRIGGER IF EXISTS trg_audit_logs_no_truncate ON public.audit_logs;
+CREATE TRIGGER trg_audit_logs_no_truncate
+    BEFORE TRUNCATE ON public.audit_logs
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION public.prevent_audit_logs_mutation();
+
+-- Least-privilege application role creation and grants are injected at container init via
+-- app/db/init/099_init_staging_roles.sh using environment variables (never hardcoded in schema SQL).

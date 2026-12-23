@@ -181,7 +181,7 @@ def normalize_vital_to_si(
     except ValueError:
         num_val = None
 
-    if mtype in {"WT", "WEIGHT"} and num_val is not None:
+    if mtype in {"WT", "WEIGHT", "BODY WEIGHT"} and num_val is not None:
         if unit in {"lb", "lbs", "pound", "pounds"}:
             si_val = round(num_val * 0.45359237, 2)
         else:
@@ -199,7 +199,7 @@ def normalize_vital_to_si(
             }
         ]
 
-    if mtype in {"HT", "HEIGHT"} and num_val is not None:
+    if mtype in {"HT", "HEIGHT", "BODY HEIGHT"} and num_val is not None:
         if unit in {"in", "inch", "inches"}:
             si_val = round(num_val * 2.54, 2)
         elif unit in {"m", "meter", "meters"}:
@@ -219,7 +219,7 @@ def normalize_vital_to_si(
             }
         ]
 
-    if mtype in {"TEMP", "TEMPERATURE"} and num_val is not None:
+    if mtype in {"TEMP", "TEMPERATURE", "BODY TEMPERATURE"} and num_val is not None:
         if unit in {"f", "°f", "degf", "fahrenheit"}:
             si_val = round((num_val - 32.0) * 5.0 / 9.0, 2)
         else:
@@ -239,15 +239,24 @@ def normalize_vital_to_si(
 
     loinc_map = {
         "HR": ("8867-4", "Heart rate", "bpm"),
+        "HEART RATE": ("8867-4", "Heart rate", "bpm"),
+        "PULSE": ("8867-4", "Heart rate", "bpm"),
         "BMI": ("39156-5", "Body mass index", "kg/m2"),
+        "BODY MASS INDEX": ("39156-5", "Body mass index", "kg/m2"),
         "WAIST": ("8280-0", "Waist circumference", "cm"),
+        "WAIST CIRCUMFERENCE": ("8280-0", "Waist circumference", "cm"),
         "SPO2": ("2708-6", "Oxygen saturation", "%"),
+        "O2 SAT": ("2708-6", "Oxygen saturation", "%"),
+        "OXYGEN SATURATION": ("2708-6", "Oxygen saturation", "%"),
         "RR": ("9279-1", "Respiratory rate", "/min"),
+        "RESPIRATORY RATE": ("9279-1", "Respiratory rate", "/min"),
         "SYSTOLIC_BP": ("8480-6", "Systolic blood pressure", "mmHg"),
         "DIASTOLIC_BP": ("8462-4", "Diastolic blood pressure", "mmHg"),
         "A1C": ("4548-4", "Hemoglobin A1c", "%"),
         "HBA1C": ("4548-4", "Hemoglobin A1c", "%"),
         "EGFR": ("33914-3", "eGFR", "mL/min/1.73m2"),
+        "FBG": ("1558-6", "Fasting blood glucose", "mmol/L"),
+        "FBS": ("1558-6", "Fasting blood glucose", "mmol/L"),
     }
     code, display, default_unit = loinc_map.get(mtype, ("", mtype or "Measurement", raw_unit or ""))
     return [

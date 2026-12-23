@@ -51,6 +51,7 @@ def parse_patient_list_csv(csv_bytes: bytes | None) -> list[dict[str, str]]:
                 "last_name": norm.get("lastname") or norm.get("last_name") or norm.get("surname") or "",
                 "first_name": norm.get("firstname") or norm.get("first_name") or norm.get("givenname") or "",
                 "dob": norm.get("dob") or norm.get("dateofbirth") or norm.get("birth_date") or "",
+                "gender": norm.get("gender") or norm.get("sex") or "",
                 "hin": norm.get("healthcardnumber") or norm.get("hin") or norm.get("ohip") or "",
                 "email": norm.get("email") or "",
                 "phone": norm.get("phone") or norm.get("cellphone") or "",

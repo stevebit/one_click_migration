@@ -49,6 +49,8 @@ def test_milestone2_delta_cutover_and_prior_version_rollback(clean_databases):
         )
         sconn.commit()
         r1 = run_dry_run_pipeline(sconn, econn, job_id=job1["id"], actor_id=clinician.id, actor_role=clinician.role)
+        with sconn.cursor() as cur:
+            cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job1["id"]),))
         record_cutover_signoff(sconn, job_id=job1["id"], user=clinician, acknowledged_scope_limits=r1["scope_gaps"])
         sconn.commit()
         execute_cutover(sconn, econn, job_id=job1["id"], actor_id=clinician.id, actor_role=clinician.role)
@@ -69,6 +71,8 @@ def test_milestone2_delta_cutover_and_prior_version_rollback(clean_databases):
         )
         sconn.commit()
         r2 = run_dry_run_pipeline(sconn, econn, job_id=job2["id"], actor_id=clinician.id, actor_role=clinician.role)
+        with sconn.cursor() as cur:
+            cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job2["id"]),))
         record_cutover_signoff(sconn, job_id=job2["id"], user=clinician, acknowledged_scope_limits=r2["scope_gaps"])
         sconn.commit()
         delta_res = execute_cutover(sconn, econn, job_id=job2["id"], actor_id=clinician.id, actor_role=clinician.role)
@@ -106,6 +110,8 @@ def test_milestone2_and_3_emr_adapters_end_to_end(clean_databases, adapter_name)
         sconn.commit()
         recon = run_dry_run_pipeline(sconn, econn, job_id=job["id"], actor_id=clinician.id, actor_role=clinician.role)
         assert recon["parsed_patients"] == 4
+        with sconn.cursor() as cur:
+            cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job["id"]),))
         record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=recon["scope_gaps"])
         sconn.commit()
         res = execute_cutover(sconn, econn, job_id=job["id"], actor_id=clinician.id, actor_role=clinician.role)
@@ -157,6 +163,8 @@ def test_milestone3_bulk_pdf_fallback_and_clinician_gated_ai_suggestions(clean_d
         assert r_rev.json()["status"] == "approved"
 
         # Cutover writes patients & clinic-supplied Legacy PDF Chart Archives (and 0 unverified clinical observations)
+        with sconn.cursor() as cur:
+            cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job["id"]),))
         record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=recon["scope_gaps"])
         sconn.commit()
         res = execute_cutover(sconn, econn, job_id=job["id"], actor_id=clinician.id, actor_role=clinician.role)

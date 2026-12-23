@@ -6,11 +6,17 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from app.core.attachments import convert_tiff_to_pdf, guess_content_type, resolve_companion_file
+from app.core.attachments import (
+    convert_tiff_to_pdf,
+    guess_content_type,
+    normalize_file_extension,
+    resolve_companion_file,
+    validate_attachment_bytes,
+)
 from app.core.cds_parser import ParsedPatientChart
 from app.core.encryption import FieldEncryptor
 from app.core.normalizer import (
@@ -20,7 +26,12 @@ from app.core.normalizer import (
     normalize_vital_to_si,
     parse_partial_date,
 )
-from app.core.upload import StorageBackend
+from app.core.upload import (
+    StorageBackend,
+    sanitize_blob_filename,
+    sanitize_path_segment,
+    validate_blob_path,
+)
 from app.config import get_settings
 
 
@@ -54,6 +65,64 @@ def _parse_int(val: str | None) -> int | None:
         return int(float(val.strip()))
     except ValueError:
         return None
+
+
+def _parse_bool_flag(val: str | None) -> bool | None:
+    if val is None:
+        return None
+    low = val.strip().lower()
+    if low in {"y", "yes", "true", "1"}:
+        return True
+    if low in {"n", "no", "false", "0"}:
+        return False
+    return None
+
+
+def _is_date_in_past(d, today: date) -> bool:
+    if d is None:
+        return False
+    if d.full_date is not None:
+        return d.full_date < today
+    raw = (d.raw_text or "").strip()
+    if d.precision == "month" and len(raw) >= 7:
+        try:
+            y, m = int(raw[:4]), int(raw[5:7])
+            return (y, m) < (today.year, today.month)
+        except ValueError:
+            return False
+    if d.precision == "year" and len(raw) >= 4:
+        try:
+            return int(raw[:4]) < today.year
+        except ValueError:
+            return False
+    return False
+
+
+def _is_date_future_or_today(d, today: date) -> bool:
+    if d is None:
+        return False
+    if d.full_date is not None:
+        return d.full_date >= today
+    raw = (d.raw_text or "").strip()
+    if d.precision == "month" and len(raw) >= 7:
+        try:
+            y, m = int(raw[:4]), int(raw[5:7])
+            return (y, m) >= (today.year, today.month)
+        except ValueError:
+            return False
+    if d.precision == "year" and len(raw) >= 4:
+        try:
+            return int(raw[:4]) >= today.year
+        except ValueError:
+            return False
+    return False
+
+
+def _attach_partial_date(fhir_obj: dict[str, Any], field_name: str, parsed_date) -> None:
+    """Preserve partial date precision in fhir_resource without fabricating a day or current timestamp."""
+    if parsed_date is not None and parsed_date.full_date is None and parsed_date.raw_text:
+        fhir_obj[f"{field_name}Partial"] = parsed_date.raw_text
+        fhir_obj[f"{field_name}Precision"] = parsed_date.precision
 
 
 @dataclass
@@ -95,6 +164,7 @@ def map_patient_chart(
     settings = get_settings()
     demo = chart.demographics
     patient_key = str(demo.get("vendor_patient_id") or Path(chart.source_file).stem)
+    safe_patient_key = sanitize_path_segment(patient_key, fallback="patient")
     patient_uuid = existing_patient_id or str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"northstar:migration:{source_system}:patient:{patient_key}")
     )
@@ -118,11 +188,83 @@ def map_patient_chart(
         except ValueError:
             pass
 
+    deceased_flag = _parse_bool_flag(demo.get("deceased"))
+    person_status_raw = (demo.get("person_status") or "").strip().upper()
+    deceased_date = parse_partial_date(
+        (demo.get("deceased_date") or {}).get("full"),
+        (demo.get("deceased_date") or {}).get("year_month"),
+        (demo.get("deceased_date") or {}).get("year_only"),
+    )
+    is_deceased = bool(deceased_flag is True or person_status_raw in {"D", "DECEASED"})
+    is_active = False if (is_deceased or person_status_raw in {"I", "INACTIVE"}) else True
+
+    ec = demo.get("emergency_contact") or {}
+    ec_phones = ec.get("phones") or {}
+    ec_primary_phone = ec_phones.get("C") or ec_phones.get("R") or ec_phones.get("W")
+
+    term_d = parse_partial_date(demo.get("termination_date"))
+    term_date_iso = term_d.full_date.isoformat() if term_d and term_d.full_date else None
+    enrol_d = parse_partial_date(demo.get("enrolment_date"))
+    enrol_date_iso = enrol_d.full_date.isoformat() if enrol_d and enrol_d.full_date else None
+
+    patient_fhir: dict[str, Any] = {
+        "resourceType": "Patient",
+        "sourceSystem": source_system,
+        "cdsVersion": chart.cds_version,
+    }
+    if demo.get("chart_number"):
+        patient_fhir["chartNumber"] = demo["chart_number"]
+    if demo.get("other_names"):
+        patient_fhir["otherNames"] = demo["other_names"]
+    if person_status_raw:
+        patient_fhir["personStatus"] = person_status_raw
+    if demo.get("preferred_spoken_language") and demo["preferred_spoken_language"] != demo.get("preferred_language"):
+        patient_fhir["preferredSpokenLanguage"] = demo["preferred_spoken_language"]
+    if demo.get("preferred_official_language") and demo["preferred_official_language"] != demo.get("preferred_language"):
+        patient_fhir["preferredOfficialLanguage"] = demo["preferred_official_language"]
+    if demo.get("additional_contacts"):
+        patient_fhir["additionalContacts"] = demo["additional_contacts"]
+        bundle.warnings.append(
+            {
+                "category": "demographics",
+                "code": "unmapped_clinical_field",
+                "severity": "warning",
+                "source_path": f"{chart.source_file}/Demographics/Contact",
+                "raw_text": (
+                    f"{len(demo['additional_contacts'])} additional Contact(s) beyond primary emergency contact "
+                    f"preserved in fhir_resource.additionalContacts."
+                ),
+            }
+        )
+    _attach_partial_date(patient_fhir, "deceasedDate", deceased_date)
+    _attach_partial_date(patient_fhir, "enrollmentTerminationDate", term_d)
+
+    primary_physician = demo.get("primary_physician")
+    if primary_physician:
+        patient_fhir["primaryPhysician"] = primary_physician
+        bundle.warnings.append(
+            {
+                "category": "demographics",
+                "code": "unmapped_clinical_field",
+                "severity": "warning",
+                "source_path": f"{chart.source_file}/Demographics/PrimaryPhysician",
+                "raw_text": (
+                    f"PrimaryPhysician not linked to fhir_practitioners FK (preserved in fhir_resource): "
+                    f"name={primary_physician.get('name') or ''}, "
+                    f"ohip={primary_physician.get('ohip_id') or ''}, "
+                    f"cpso={primary_physician.get('cpso') or ''}"
+                ),
+            }
+        )
+
     patient_row: dict[str, Any] = {
         "id": patient_uuid,
         "display_id": _display_id("PAT", source_system, patient_key),
         "email": email_raw,
         "password_hash": None,  # Safety override: never create patient login accounts
+        "active": is_active,
+        "deceased_boolean": is_deceased,
+        "deceased_datetime": deceased_date.full_date.isoformat() if deceased_date and deceased_date.full_date else None,
         "name_prefix": demo.get("name_prefix"),
         "given_name": demo.get("given_name"),
         "middle_name": demo.get("middle_name"),
@@ -135,20 +277,32 @@ def map_patient_chart(
         "health_card_version": demo.get("health_card_version"),
         "health_card_expiry_date": demo.get("health_card_expiry")[:10] if demo.get("health_card_expiry") else None,
         "health_card_province": demo.get("health_card_province") or "ON",
+        "sin": (demo.get("sin") or "")[:20] or None,
+        "preferred_language": (demo.get("preferred_language") or "")[:50] or None,
+        "contact_note": demo.get("note_about_patient"),
         "phone": encryptor.encrypt_str(primary_phone),
         "phone_cell": encryptor.encrypt_str(phones.get("C")),
         "phone_residence": encryptor.encrypt_str(phones.get("R")),
         "phone_work": encryptor.encrypt_str(phones.get("W")),
+        "phone_work_extension": (demo.get("phone_work_extension") or "")[:10] or None,
+        "emergency_contact_name": (ec.get("name") or "")[:255] or None,
+        "emergency_contact_relationship": (ec.get("relationship") or "")[:100] or None,
+        "emergency_contact_phone": encryptor.encrypt_str(ec_primary_phone),
+        "emergency_contact_cell": encryptor.encrypt_str(ec_phones.get("C")),
+        "emergency_contact_work": encryptor.encrypt_str(ec_phones.get("W")),
+        "emergency_contact_work_ext": (ec.get("work_ext") or "")[:10] or None,
+        "emergency_contact_email": (ec.get("email") or "")[:255] or None,
         "address_line": demo.get("address_line"),
         "address_city": demo.get("address_city"),
         "address_state": demo.get("address_state"),
         "address_postal_code": demo.get("address_postal_code"),
         "enrolment_status": demo.get("enrolment_status") or "unrostered",
+        "enrollment_termination_date": term_date_iso,
         # Safety overrides: suppress all patient notifications on import
         "sms_notifications": False,
         "email_notifications": False,
         "push_notifications": False,
-        "fhir_resource": {"resourceType": "Patient", "sourceSystem": source_system, "cdsVersion": chart.cds_version},
+        "fhir_resource": patient_fhir,
     }
     pat_rec_key = f"patient:{patient_key}"
     bundle.records.append(
@@ -162,21 +316,34 @@ def map_patient_chart(
     )
 
     # Coverage from Enrolment
-    if demo.get("enrolment_status"):
+    if demo.get("enrolment_status") or demo.get("enrolment_date") or demo.get("termination_date") or demo.get("termination_reason"):
         cov_key = f"coverage:{patient_key}"
+        cov_status = "cancelled" if _is_date_in_past(term_d, date.today()) else "active"
+        cov_fhir: dict[str, Any] = {"resourceType": "Coverage", "sourceSystem": source_system}
+        _attach_partial_date(cov_fhir, "periodStart", enrol_d)
+        _attach_partial_date(cov_fhir, "periodEnd", term_d)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_coverage",
                 source_system=source_system,
                 source_record_key=cov_key,
-                source_content_hash=_stable_hash({"status": demo.get("enrolment_status"), "date": demo.get("enrolment_date")}),
+                source_content_hash=_stable_hash(
+                    {
+                        "status": demo.get("enrolment_status"),
+                        "date": demo.get("enrolment_date"),
+                        "termination_date": demo.get("termination_date"),
+                        "termination_reason": demo.get("termination_reason"),
+                    }
+                ),
                 row={
                     "patient_id": patient_uuid,
                     "identifier": patient_key,
-                    "status": "active",
+                    "status": cov_status,
                     "coverage_type": demo.get("enrolment_status"),
-                    "period_start": demo.get("enrolment_date")[:10] if demo.get("enrolment_date") else None,
-                    "fhir_resource": {"resourceType": "Coverage", "sourceSystem": source_system},
+                    "period_start": enrol_date_iso,
+                    "period_end": term_date_iso,
+                    "termination_reason": (demo.get("termination_reason") or "")[:255] or None,
+                    "fhir_resource": cov_fhir,
                 },
             )
         )
@@ -242,11 +409,23 @@ def map_patient_chart(
             alg.get("start_date", {}).get("year_month"),
             alg.get("start_date", {}).get("year_only"),
         )
+        rd = parse_partial_date(
+            (alg.get("recorded_date") or {}).get("full"),
+            (alg.get("recorded_date") or {}).get("year_month"),
+            (alg.get("recorded_date") or {}).get("year_only"),
+        )
         rec_key = (
             f"allergy:{patient_key}:{alg['source_id']}"
             if alg.get("source_id")
             else _fallback_key("allergy", patient_key, sub_text, alg.get("reaction"), idx)
         )
+        alg_fhir: dict[str, Any] = {
+            "resourceType": "AllergyIntolerance",
+            "allergyState": "nkda" if is_nkda else ("uncoded" if is_uncoded else "coded"),
+            "sourceSeverityCode": alg.get("severity_code"),
+            "sourceReactionType": alg.get("reaction_type"),
+        }
+        _attach_partial_date(alg_fhir, "recordedDate", rd)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_allergies",
@@ -257,29 +436,31 @@ def map_patient_chart(
                     "patient_id": patient_uuid,
                     "clinical_status": "inactive" if is_nkda else "active",
                     "verification_status": "confirmed" if is_nkda else "unconfirmed",
-                    "allergy_type": "allergy",
+                    "allergy_type": "intolerance" if (alg.get("reaction_type") or "").strip().upper() == "IN" else "allergy",
                     "category": "medication" if (alg.get("property") or "").upper() == "DR" else "other",
                     "criticality": crit,
                     "severity": sev,
+                    "substance_code_system": (alg.get("code_system") or "")[:255] or None,
+                    "substance_code_value": (alg.get("code_value") or "")[:100] or None,
+                    "substance_code_display": (alg.get("code_display") or "")[:500] or None,
+                    "coded_display": alg.get("code_display"),
                     "substance_text": sub_text,
                     "original_text": sub_text,
                     "reaction_manifestation": alg.get("reaction"),
                     "onset_datetime": sd.full_date.isoformat() if sd and sd.full_date else None,
                     "onset_string": sd.raw_text if sd else None,
+                    "recorded_date": rd.full_date.isoformat() if rd and rd.full_date else None,
                     "needs_reconciliation": bool(is_uncoded or needs_rev),
                     "target_type": "ingredient",
                     "notes": alg.get("notes"),
-                    "fhir_resource": {
-                        "resourceType": "AllergyIntolerance",
-                        "allergyState": "nkda" if is_nkda else ("uncoded" if is_uncoded else "coded"),
-                        "sourceSeverityCode": alg.get("severity_code"),
-                    },
+                    "fhir_resource": alg_fhir,
                 },
             )
         )
 
     # 3. Medications -> fhir_medications (+ fhir_medication_requests when discrete Rx present)
     active_med_count = 0
+    today = date.today()
     for idx, med in enumerate(chart.medications):
         drug_name = med.get("drug_name") or "Unnamed Medication"
         din = normalize_din(med.get("din"))
@@ -287,6 +468,7 @@ def map_patient_chart(
         status_raw = (med.get("status") or "").strip().lower()
         long_term_raw = (med.get("long_term") or "").strip().upper()
         long_term = long_term_raw == "Y"
+        is_prn = _parse_bool_flag(med.get("prn")) is True
         end_d = parse_partial_date(
             med.get("end_date", {}).get("full"),
             med.get("end_date", {}).get("year_month"),
@@ -297,21 +479,34 @@ def map_patient_chart(
             med.get("start_date", {}).get("year_month"),
             med.get("start_date", {}).get("year_only"),
         )
+        rx_d = parse_partial_date(
+            (med.get("rx_date") or {}).get("full"),
+            (med.get("rx_date") or {}).get("year_month"),
+            (med.get("rx_date") or {}).get("year_only"),
+        )
+        duration_days = _parse_int(med.get("duration"))
 
-        # Determine active vs past; flag truly ambiguous cases instead of guessing
+        # Determine active vs past; EndDate marks completed ONLY when actually in the past relative to today
         ambiguous_status = False
-        if past_flag == "Y" or status_raw in {"stopped", "completed", "inactive", "discontinued"} or (end_d and end_d.full_date):
+        if (
+            past_flag == "Y"
+            or status_raw in {"stopped", "completed", "inactive", "discontinued", "ended", "historical", "archived", "cancelled", "canceled"}
+            or _is_date_in_past(end_d, today)
+        ):
             is_past = True
             med_status = "completed"
-        elif status_raw == "active" or (long_term and past_flag != "Y"):
+        elif (
+            status_raw in {"active", "current", "ongoing"}
+            or (long_term and past_flag != "Y")
+            or (_is_date_future_or_today(end_d, today) and past_flag != "Y")
+        ):
             is_past = False
             med_status = "active"
             active_med_count += 1
         elif long_term_raw == "N" and past_flag == "N":
             # Short-course prescription: decide active vs completed from dates/duration if possible
-            duration_days = _parse_int(med.get("duration"))
             if start_d and start_d.full_date and duration_days is not None and duration_days > 0:
-                if start_d.full_date + timedelta(days=duration_days) < date.today():
+                if start_d.full_date + timedelta(days=duration_days) < today:
                     is_past = True
                     med_status = "completed"
                 else:
@@ -364,6 +559,19 @@ def map_patient_chart(
             if med.get("source_id")
             else _fallback_key("medication", patient_key, drug_name, din, idx)
         )
+        med_fhir: dict[str, Any] = {"resourceType": "MedicationStatement", "sourceSystem": source_system}
+        if med.get("prescriber"):
+            med_fhir["prescriber"] = med["prescriber"]
+        if med.get("prescriber_ohip_id"):
+            med_fhir["prescriberOhipId"] = med["prescriber_ohip_id"]
+        if med.get("treatment_type"):
+            med_fhir["treatmentType"] = med["treatment_type"]
+        if med.get("duration") and duration_days is None:
+            med_fhir["durationText"] = med["duration"]
+        _attach_partial_date(med_fhir, "effectiveStart", start_d)
+        _attach_partial_date(med_fhir, "effectiveEnd", end_d)
+        _attach_partial_date(med_fhir, "prescriptionWrittenDate", rx_d)
+
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_medications",
@@ -385,16 +593,20 @@ def map_patient_chart(
                     "effective_end": end_d.full_date.isoformat() if end_d and end_d.full_date else None,
                     "is_long_term": long_term,
                     "is_past_medication": is_past,
+                    "is_prn": is_prn,
+                    "treatment_length_days": duration_days,
+                    "pharmacist_instructions": med.get("instructions"),
+                    "source_reference": (med.get("prescriber") or "")[:255] or None,
                     "needs_reconciliation": bool(missing_din_active or ambiguous_status),
                     "reconciliation_reason": "missing_din" if missing_din_active else ("ambiguous_status" if ambiguous_status else None),
                     "notes": med.get("notes"),
-                    "fhir_resource": {"resourceType": "MedicationStatement", "sourceSystem": source_system},
+                    "fhir_resource": med_fhir,
                 },
             )
         )
 
         # Discrete prescription -> fhir_medication_requests
-        if med.get("rx_date", {}).get("full") or med.get("quantity"):
+        if rx_d is not None or med.get("quantity") or med.get("refills"):
             rx_key = f"med_request:{patient_key}:{med.get('source_id') or idx}"
             bundle.records.append(
                 StagedRecord(
@@ -407,14 +619,21 @@ def map_patient_chart(
                         "medication_name": drug_name[:500],
                         "dosage": (med.get("dosage") or "")[:255] or None,
                         "frequency": (med.get("frequency") or "")[:255] or None,
+                        "duration": (med.get("duration") or "")[:255] or None,
                         "route": (med.get("route") or "")[:100] or None,
                         "status": med_status,
+                        "authored_on": rx_d.full_date.isoformat() if rx_d and rx_d.full_date else None,
                         "din": din,
                         "drug_strength": med.get("strength"),
                         "quantity": _parse_float(med.get("quantity")),
                         "number_of_refills": _parse_int(med.get("refills")) or 0,
                         "is_long_term": long_term,
                         "is_past_medication": is_past,
+                        "is_prn": is_prn,
+                        "treatment_type": (med.get("treatment_type") or "")[:100] or None,
+                        "treatment_length_days": duration_days,
+                        "pharmacist_instructions": med.get("instructions"),
+                        "notes": med.get("notes"),
                         "visible_to_patient": False,  # Safety override
                         "needs_reconciliation": bool(missing_din_active or ambiguous_status),
                     },
@@ -432,11 +651,19 @@ def map_patient_chart(
             prob.get("onset_date", {}).get("year_month"),
             prob.get("onset_date", {}).get("year_only"),
         )
+        res_d = parse_partial_date(
+            (prob.get("resolution_date") or {}).get("full"),
+            (prob.get("resolution_date") or {}).get("year_month"),
+            (prob.get("resolution_date") or {}).get("year_only"),
+        )
         rec_key = (
             f"condition:{patient_key}:{prob['source_id']}"
             if prob.get("source_id")
             else _fallback_key("condition", patient_key, prob.get("description"), idx)
         )
+        cond_fhir: dict[str, Any] = {"resourceType": "Condition", "sourceSystem": source_system}
+        _attach_partial_date(cond_fhir, "onsetDate", od)
+        _attach_partial_date(cond_fhir, "resolutionDate", res_d)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_conditions",
@@ -451,13 +678,17 @@ def map_patient_chart(
                     "code_system": prob.get("code_system"),
                     "code_value": prob.get("code_value"),
                     "code_display": prob.get("code_display"),
+                    "coded_display": prob.get("code_display"),
                     "code_text": prob.get("description") or "Unspecified problem",
                     "original_text": prob.get("description"),
                     "onset_datetime": od.full_date.isoformat() if od and od.full_date else None,
                     "onset_string": od.raw_text if od else None,
+                    "resolution_date": res_d.full_date.isoformat() if res_d and res_d.full_date else None,
+                    "recorded_date": None,
+                    "life_stage": (prob.get("life_stage") or "")[:50] or None,
                     "visible_to_patient": False,  # Safety override (live default is TRUE)
                     "notes": prob.get("notes"),
-                    "fhir_resource": {"resourceType": "Condition", "sourceSystem": source_system},
+                    "fhir_resource": cond_fhir,
                 },
             )
         )
@@ -469,6 +700,11 @@ def map_patient_chart(
             ph.get("event_date", {}).get("year_month"),
             ph.get("event_date", {}).get("year_only"),
         )
+        res_d = parse_partial_date(
+            (ph.get("resolved_date") or {}).get("full"),
+            (ph.get("resolved_date") or {}).get("year_month"),
+            (ph.get("resolved_date") or {}).get("year_only"),
+        )
         is_surgical = "surg" in (ph.get("category") or "").lower() or "ectomy" in (ph.get("description") or "").lower()
         if is_surgical:
             rec_key = (
@@ -476,6 +712,10 @@ def map_patient_chart(
                 if ph.get("source_id")
                 else _fallback_key("procedure", patient_key, ph.get("description"), idx)
             )
+            proc_fhir: dict[str, Any] = {"resourceType": "Procedure", "sourceSystem": source_system}
+            _attach_partial_date(proc_fhir, "performedDate", ed)
+            if res_d:
+                proc_fhir["resolvedDate"] = res_d.full_date.isoformat() if res_d.full_date else res_d.raw_text
             bundle.records.append(
                 StagedRecord(
                     target_table="fhir_procedures",
@@ -486,12 +726,16 @@ def map_patient_chart(
                         "patient_id": patient_uuid,
                         "status": "completed",
                         "category": "surgical",
+                        "code_system": ph.get("code_system"),
+                        "code_value": ph.get("code_value"),
+                        "code_display": ph.get("code_display"),
+                        "coded_display": ph.get("code_display"),
                         "code_text": ph.get("description") or "Unspecified procedure",
                         "original_text": ph.get("description"),
                         "performed_datetime": ed.full_date.isoformat() if ed and ed.full_date else None,
                         "performed_string": ed.raw_text if ed else None,
                         "notes": ph.get("notes"),
-                        "fhir_resource": {"resourceType": "Procedure", "sourceSystem": source_system},
+                        "fhir_resource": proc_fhir,
                     },
                 )
             )
@@ -501,6 +745,9 @@ def map_patient_chart(
                 if ph.get("source_id")
                 else _fallback_key("past_condition", patient_key, ph.get("description"), idx)
             )
+            past_fhir: dict[str, Any] = {"resourceType": "Condition", "sourceSystem": source_system}
+            _attach_partial_date(past_fhir, "onsetDate", ed)
+            _attach_partial_date(past_fhir, "resolutionDate", res_d)
             bundle.records.append(
                 StagedRecord(
                     target_table="fhir_conditions",
@@ -512,24 +759,41 @@ def map_patient_chart(
                         "clinical_status": "resolved",
                         "verification_status": "confirmed",
                         "category": "past-medical-history",
+                        "code_system": ph.get("code_system"),
+                        "code_value": ph.get("code_value"),
+                        "code_display": ph.get("code_display"),
+                        "coded_display": ph.get("code_display"),
                         "code_text": ph.get("description") or "Unspecified past health item",
                         "original_text": ph.get("description"),
                         "onset_datetime": ed.full_date.isoformat() if ed and ed.full_date else None,
                         "onset_string": ed.raw_text if ed else None,
+                        "resolution_date": res_d.full_date.isoformat() if res_d and res_d.full_date else None,
+                        "recorded_date": None,
                         "visible_to_patient": False,  # Safety override
                         "notes": ph.get("notes"),
-                        "fhir_resource": {"resourceType": "Condition", "sourceSystem": source_system},
+                        "fhir_resource": past_fhir,
                     },
                 )
             )
 
     # 6. Family History -> fhir_family_history
     for idx, fh in enumerate(chart.family_history):
+        sd = parse_partial_date(
+            (fh.get("start_date") or {}).get("full"),
+            (fh.get("start_date") or {}).get("year_month"),
+            (fh.get("start_date") or {}).get("year_only"),
+        )
+        age_int = _parse_int(fh.get("age_at_onset"))
+        age_str = (fh.get("age_at_onset") or "")[:100] or None
         rec_key = (
             f"family:{patient_key}:{fh['source_id']}"
             if fh.get("source_id")
             else _fallback_key("family", patient_key, fh.get("relationship"), fh.get("description"), idx)
         )
+        fh_fhir: dict[str, Any] = {"resourceType": "FamilyMemberHistory", "sourceSystem": source_system}
+        if sd:
+            fh_fhir["startDate"] = sd.full_date.isoformat() if sd.full_date else sd.raw_text
+            _attach_partial_date(fh_fhir, "startDate", sd)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_family_history",
@@ -542,20 +806,37 @@ def map_patient_chart(
                     "relationship_text": fh.get("relationship"),
                     "relationship_display": fh.get("relationship"),
                     "condition_code_text": fh.get("description"),
-                    "age_at_onset": _parse_int(fh.get("age_at_onset")),
+                    "age_at_onset": age_int,
+                    "onset_age_string": age_str if age_int is None else None,
+                    "life_stage": (fh.get("life_stage") or "")[:50] or None,
                     "notes": fh.get("notes"),
-                    "fhir_resource": {"resourceType": "FamilyMemberHistory", "sourceSystem": source_system},
+                    "fhir_resource": fh_fhir,
                 },
             )
         )
 
     # 7. Risk Factors -> fhir_observations (social-history)
     for idx, rf in enumerate(chart.risk_factors):
+        sd = parse_partial_date(
+            (rf.get("start_date") or {}).get("full"),
+            (rf.get("start_date") or {}).get("year_month"),
+            (rf.get("start_date") or {}).get("year_only"),
+        )
+        ed = parse_partial_date(
+            (rf.get("end_date") or {}).get("full"),
+            (rf.get("end_date") or {}).get("year_month"),
+            (rf.get("end_date") or {}).get("year_only"),
+        )
         rec_key = (
             f"risk_factor:{patient_key}:{rf['source_id']}"
             if rf.get("source_id")
             else _fallback_key("risk_factor", patient_key, rf.get("risk_factor"), idx)
         )
+        rf_fhir: dict[str, Any] = {"resourceType": "Observation", "sourceSystem": source_system}
+        _attach_partial_date(rf_fhir, "effectiveDateTime", sd)
+        if ed:
+            rf_fhir["endDate"] = ed.full_date.isoformat() if ed.full_date else ed.raw_text
+            _attach_partial_date(rf_fhir, "endDate", ed)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_observations",
@@ -567,10 +848,11 @@ def map_patient_chart(
                     "status": "final",
                     "category": "social-history",
                     "code_text": "Risk Factor",
+                    "effective_datetime": sd.full_date.isoformat() if sd and sd.full_date else None,
                     "value_string": rf.get("risk_factor"),
                     "value_type": "string",
                     "notes": rf.get("notes"),
-                    "fhir_resource": {"resourceType": "Observation", "sourceSystem": source_system},
+                    "fhir_resource": rf_fhir,
                 },
             )
         )
@@ -582,11 +864,21 @@ def map_patient_chart(
             imm.get("date", {}).get("year_month"),
             imm.get("date", {}).get("year_only"),
         )
+        exp_d = parse_partial_date(
+            (imm.get("expiration_date") or {}).get("full"),
+            (imm.get("expiration_date") or {}).get("year_month"),
+            (imm.get("expiration_date") or {}).get("year_only"),
+        )
         rec_key = (
             f"immunization:{patient_key}:{imm['source_id']}"
             if imm.get("source_id")
             else _fallback_key("immunization", patient_key, imm.get("vaccine_name"), d.raw_text if d else "", idx)
         )
+        imm_fhir: dict[str, Any] = {"resourceType": "Immunization", "sourceSystem": source_system}
+        if imm.get("code_system"):
+            imm_fhir["vaccineCodeSystem"] = imm["code_system"]
+        _attach_partial_date(imm_fhir, "administeredDate", d)
+        _attach_partial_date(imm_fhir, "expirationDate", exp_d)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_immunizations",
@@ -596,10 +888,12 @@ def map_patient_chart(
                 row={
                     "patient_id": patient_uuid,
                     "vaccine_name": (imm.get("vaccine_name") or "Unknown Vaccine")[:255],
+                    "vaccine_code": (imm.get("code_value") or "")[:100] or None,
                     "vaccine_text": imm.get("vaccine_name"),
                     "immunization_type": imm.get("immunization_type"),
                     "administered_date": d.full_date.isoformat() if d and d.full_date else None,
                     "administered_date_precision": d.precision if d else "day",
+                    "expiration_date": exp_d.full_date.isoformat() if exp_d and exp_d.full_date else None,
                     "status": "not-done" if (imm.get("refused") or "").upper() == "Y" else "completed",
                     "lot_number": imm.get("lot_number"),
                     "route": imm.get("route"),
@@ -609,7 +903,7 @@ def map_patient_chart(
                     "refusal_reason": imm.get("refusal_reason"),
                     "original_text": imm.get("vaccine_name"),
                     "notes": imm.get("notes") or (f"Partial date: {d.raw_text}" if d and not d.full_date else None),
-                    "fhir_resource": {"resourceType": "Immunization", "sourceSystem": source_system},
+                    "fhir_resource": imm_fhir,
                 },
             )
         )
@@ -621,11 +915,29 @@ def map_patient_chart(
             note.get("event_date", {}).get("year_month"),
             note.get("event_date", {}).get("year_only"),
         )
+        entered_d = parse_partial_date(
+            (note.get("entered_date") or {}).get("full"),
+            (note.get("entered_date") or {}).get("year_month"),
+            (note.get("entered_date") or {}).get("year_only"),
+        )
         rec_key = (
             f"encounter:{patient_key}:{note['source_id']}"
             if note.get("source_id")
             else _fallback_key("encounter", patient_key, ed.raw_text if ed else "", idx)
         )
+        enc_fhir: dict[str, Any] = {
+            "resourceType": "Encounter",
+            "sourceSystem": source_system,
+            "sourceAuthorName": note.get("author"),
+            "isHistoricalImport": True,
+        }
+        if note.get("author_ohip_id"):
+            enc_fhir["sourceAuthorOhipId"] = note["author_ohip_id"]
+        if note.get("note_type"):
+            enc_fhir["sourceNoteType"] = note["note_type"]
+        if entered_d:
+            enc_fhir["enteredDateTime"] = entered_d.full_date.isoformat() if entered_d.full_date else entered_d.raw_text
+        _attach_partial_date(enc_fhir, "periodStart", ed)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_encounters",
@@ -641,7 +953,7 @@ def map_patient_chart(
                     "type_code": "historical-import",
                     "type_display": "Historical EMR Note",
                     "reason_code_text": note.get("content"),
-                    "period_start": ed.full_date.isoformat() if ed and ed.full_date else datetime.now(timezone.utc).isoformat(),
+                    "period_start": ed.full_date.isoformat() if ed and ed.full_date else None,
                     "period_end": ed.full_date.isoformat() if ed and ed.full_date else None,
                     "current_phase": None,
                     "physician_review_required": False,
@@ -651,12 +963,7 @@ def map_patient_chart(
                     "expires_at": None,
                     "service_provider_reference": f"Organization/{source_system}",
                     "is_historical_import": True,
-                    "fhir_resource": {
-                        "resourceType": "Encounter",
-                        "sourceSystem": source_system,
-                        "sourceAuthorName": note.get("author"),
-                        "isHistoricalImport": True,
-                    },
+                    "fhir_resource": enc_fhir,
                 },
             )
         )
@@ -676,6 +983,19 @@ def map_patient_chart(
             first_lab.get("collection_date", {}).get("year_month"),
             first_lab.get("collection_date", {}).get("year_only"),
         )
+        rd = parse_partial_date(
+            (first_lab.get("result_date") or {}).get("full"),
+            (first_lab.get("result_date") or {}).get("year_month"),
+            (first_lab.get("result_date") or {}).get("year_only"),
+        )
+        dr_fhir: dict[str, Any] = {"resourceType": "DiagnosticReport", "sourceSystem": source_system}
+        _attach_partial_date(dr_fhir, "collectionDate", cd)
+        _attach_partial_date(dr_fhir, "resultDate", rd)
+        eff_date_iso = (
+            cd.full_date.isoformat()
+            if cd and cd.full_date
+            else (rd.full_date.isoformat() if rd and rd.full_date else None)
+        )
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_diagnostic_reports",
@@ -694,9 +1014,13 @@ def map_patient_chart(
                     "code_display": first_lab.get("test_name"),
                     "emr_test_name": (first_lab.get("test_name") or "")[:255] or None,
                     "performing_lab_name": first_lab.get("lab_name"),
+                    "ordering_practitioner_name": (first_lab.get("ordering_practitioner") or "")[:255] or None,
                     "collection_datetime": cd.full_date.isoformat() if cd and cd.full_date else None,
+                    "issued_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                    "effective_date": eff_date_iso,
+                    "date_entered_in_emr": None,
                     "visible_to_patient": False,  # Safety invariant
-                    "fhir_resource": {"resourceType": "DiagnosticReport", "sourceSystem": source_system},
+                    "fhir_resource": dr_fhir,
                 },
             )
         )
@@ -706,6 +1030,11 @@ def map_patient_chart(
                 lab.get("collection_date", {}).get("year_month"),
                 lab.get("collection_date", {}).get("year_only"),
             ) or cd
+            lrd = parse_partial_date(
+                (lab.get("result_date") or {}).get("full"),
+                (lab.get("result_date") or {}).get("year_month"),
+                (lab.get("result_date") or {}).get("year_only"),
+            )
             num_val = _parse_float(lab.get("result"))
             if (lab.get("abnormal_flag") or "").upper() in {"H", "L", "HH", "LL", "A", "AA"}:
                 bundle.risk_score += 15
@@ -715,6 +1044,10 @@ def map_patient_chart(
                 if lab.get("source_id")
                 else _fallback_key("lab_obs", patient_key, acc, lab.get("test_name"), lidx)
             )
+            lab_obs_fhir: dict[str, Any] = {"resourceType": "Observation", "sourceSystem": source_system}
+            _attach_partial_date(lab_obs_fhir, "effectiveDateTime", lcd)
+            if lrd:
+                lab_obs_fhir["resultDate"] = lrd.full_date.isoformat() if lrd.full_date else lrd.raw_text
             bundle.records.append(
                 StagedRecord(
                     target_table="fhir_observations",
@@ -730,7 +1063,7 @@ def map_patient_chart(
                         "code_value": lab.get("loinc"),
                         "code_display": lab.get("test_name"),
                         "code_text": lab.get("test_name") or "Lab Test",
-                        "effective_datetime": lcd.full_date.isoformat() if lcd and lcd.full_date else datetime.now(timezone.utc).isoformat(),
+                        "effective_datetime": lcd.full_date.isoformat() if lcd and lcd.full_date else None,
                         "value_quantity_value": num_val,
                         "value_quantity_unit": lab.get("unit"),
                         "value_string": None if num_val is not None else lab.get("result"),
@@ -740,30 +1073,41 @@ def map_patient_chart(
                         "reference_range_text": lab.get("ref_text"),
                         "abnormal_flag": lab.get("abnormal_flag"),
                         "lab_notes": lab.get("notes"),
-                        "fhir_resource": {"resourceType": "Observation", "sourceSystem": source_system},
+                        "fhir_resource": lab_obs_fhir,
                     },
                 )
             )
 
-    # 11. Reports & Attachments -> fhir_documents (+ TIFF->PDF derivative, keeping original)
+    # 11. Reports & Attachments -> fhir_documents (+ TIFF->PDF derivative, radiology DiagnosticReport, safe quarantine)
+    processed_inline_refs: set[str] = set()
     for idx, rpt in enumerate(chart.reports):
         ed = parse_partial_date(
             rpt.get("event_date", {}).get("full"),
             rpt.get("event_date", {}).get("year_month"),
             rpt.get("event_date", {}).get("year_only"),
         )
-        file_ext = (rpt.get("file_ext") or "pdf").lower().lstrip(".")
-        content_type = guess_content_type(file_ext)
+        rd = parse_partial_date(
+            (rpt.get("received_date") or {}).get("full"),
+            (rpt.get("received_date") or {}).get("year_month"),
+            (rpt.get("received_date") or {}).get("year_only"),
+        )
+        resolved: str | None = None
         blob_staging_path: str | None = None
         blob_sha256: str | None = None
         blob_size: int | None = None
         raw_bytes: bytes | None = None
+        quarantined = False
+        quarantine_reason: str | None = None
+        inline_extracted_path: str | None = None
 
         if rpt.get("inline_ref") and rpt["inline_ref"] in chart.extracted_media:
             em = chart.extracted_media[rpt["inline_ref"]]
+            processed_inline_refs.add(rpt["inline_ref"])
+            inline_extracted_path = em.staging_path
             blob_staging_path = em.staging_path
             blob_sha256 = em.sha256
             blob_size = em.size_bytes
+            raw_bytes = storage.get_bytes(settings.staging_container, em.staging_path)
             if blob_size > 5 * 1024 * 1024:
                 bundle.risk_score += 10
                 bundle.risk_reasons.append("large_attachment")
@@ -780,8 +1124,6 @@ def map_patient_chart(
                 raw_bytes = companion_loader(resolved)
                 blob_size = len(raw_bytes)
                 blob_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-                blob_staging_path = f"jobs/{job_id}/attachments/{patient_key}/{blob_sha256[:12]}_{Path(resolved).name}"
-                storage.put_bytes(settings.staging_container, blob_staging_path, raw_bytes, content_type=content_type)
             else:
                 bundle.warnings.append(
                     {
@@ -793,116 +1135,283 @@ def map_patient_chart(
                     }
                 )
 
+        file_ext = normalize_file_extension(rpt.get("file_ext"), resolved or rpt.get("media_path"))
+        content_type = guess_content_type(file_ext)
+
+        if raw_bytes is not None:
+            validation = validate_attachment_bytes(
+                raw_bytes,
+                declared_ext=rpt.get("file_ext"),
+                filename=resolved or rpt.get("media_path"),
+            )
+            file_ext = validation.normalized_ext
+            content_type = validation.content_type
+            if validation.quarantine:
+                quarantined = True
+                quarantine_reason = validation.reason_code
+                q_name = sanitize_blob_filename(
+                    resolved or rpt.get("media_path") or f"inline_{idx}.{file_ext}",
+                    fallback=f"inline_{idx}.bin",
+                )
+                q_path = validate_blob_path(
+                    f"jobs/{job_id}/quarantine/{safe_patient_key}/{(blob_sha256 or 'unknown')[:12]}_{q_name}",
+                    required_prefix=f"jobs/{job_id}/",
+                )
+                storage.put_bytes(
+                    settings.staging_container,
+                    q_path,
+                    raw_bytes,
+                    content_type="application/octet-stream",
+                )
+                if inline_extracted_path:
+                    storage.delete_blob(settings.staging_container, inline_extracted_path)
+                blob_staging_path = None
+                bundle.risk_score += 10
+                bundle.risk_reasons.append("quarantined_attachment")
+                warn_severity = (
+                    "blocking"
+                    if validation.reason_code in {"malware_scanner_unavailable", "malware_scanner_error"}
+                    else "warning"
+                )
+                bundle.warnings.append(
+                    {
+                        "category": "attachments",
+                        "code": validation.reason_code or "attachment_quarantined",
+                        "severity": warn_severity,
+                        "source_path": f"{chart.source_file}/Reports[{idx}]",
+                        "raw_text": (
+                            f"{validation.message} "
+                            f"(sha256={blob_sha256}, size={blob_size}, quarantine_path={q_path})"
+                        ),
+                    }
+                )
+            elif resolved is not None:
+                safe_att_name = sanitize_blob_filename(resolved, fallback=f"attachment_{idx}.{file_ext}")
+                blob_staging_path = validate_blob_path(
+                    f"jobs/{job_id}/attachments/{safe_patient_key}/{blob_sha256[:12]}_{safe_att_name}",
+                    required_prefix=f"jobs/{job_id}/",
+                )
+                storage.put_bytes(settings.staging_container, blob_staging_path, raw_bytes, content_type=content_type)
+            if quarantined or file_ext not in {"tif", "tiff"}:
+                raw_bytes = None
+
         rec_key = (
             f"document:{patient_key}:{rpt['source_id']}"
             if rpt.get("source_id")
             else _fallback_key("document", patient_key, rpt.get("report_class"), rpt.get("media_path"), idx)
         )
+        safe_target_stem = sanitize_path_segment(rec_key.replace(":", "_"), fallback=f"document_{idx}")
+        safe_target_ext = sanitize_path_segment(file_ext, fallback="bin")
         target_blob = (
-            f"patient/{patient_uuid}/migrated/{job_id}/{rec_key.replace(':', '_')}.{file_ext}"
-            if blob_staging_path
+            validate_blob_path(
+                f"patient/{patient_uuid}/migrated/{job_id}/{safe_target_stem}.{safe_target_ext}",
+                required_prefix=f"patient/{patient_uuid}/migrated/{job_id}/",
+            )
+            if (blob_staging_path and not quarantined)
             else None
         )
+        doc_fhir: dict[str, Any] = {
+            "resourceType": "DocumentReference",
+            "sourceSystem": source_system,
+            "sha256": blob_sha256,
+        }
+        if rpt.get("facility"):
+            doc_fhir["sourceFacility"] = rpt["facility"]
+        _attach_partial_date(doc_fhir, "documentDate", ed)
+        _attach_partial_date(doc_fhir, "receiveDate", rd)
+        if quarantined:
+            doc_fhir["quarantined"] = True
+            doc_fhir["quarantineReason"] = quarantine_reason
+
+        report_class = (rpt.get("report_class") or "clinical-document")[:100]
+        report_sub = (rpt.get("sub_class") or "")[:100] or None
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_documents",
                 source_system=source_system,
                 source_record_key=rec_key,
-                source_content_hash=_stable_hash({"rpt": rpt, "sha256": blob_sha256}),
+                source_content_hash=_stable_hash({"rpt": rpt, "sha256": blob_sha256, "quarantined": quarantined}),
                 blob_staging_path=blob_staging_path,
                 blob_target_path=target_blob,
-                blob_content_type=content_type,
-                blob_sha256=blob_sha256,
+                blob_content_type=content_type if target_blob else None,
+                blob_sha256=blob_sha256 if target_blob else None,
                 row={
                     "patient_id": patient_uuid,
                     "status": "current",
-                    "category": rpt.get("report_class") or "clinical-document",
-                    "document_type": rpt.get("report_class") or "migrated_report",
-                    "document_subtype": rpt.get("sub_class"),
-                    "document_date": ed.full_date.isoformat() if ed and ed.full_date else datetime.now(timezone.utc).isoformat(),
-                    "content_type": content_type,
+                    "category": report_class,
+                    "document_type": (rpt.get("report_class") or "migrated_report")[:100],
+                    "document_subtype": report_sub,
+                    "document_date": ed.full_date.isoformat() if ed and ed.full_date else None,
+                    "receive_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                    "date_entered_in_emr": None,
+                    "description": rpt.get("notes"),
+                    "content_type": content_type[:100],
                     "content_url": target_blob,
                     "content_size": blob_size,
                     "content_data": None,  # Never put file bytes in DB
-                    "content_title": f"{rpt.get('report_class') or 'Report'} - {rpt.get('sub_class') or 'Document'}",
-                    "source_author_name": rpt.get("author"),
+                    "content_title": f"{rpt.get('report_class') or 'Report'} - {rpt.get('sub_class') or 'Document'}"[:500],
+                    "source_author_name": (rpt.get("author") or "")[:255] or None,
                     "report_content_text": rpt.get("text_content"),
                     "visible_to_patient": False,  # Safety override
                     "notify_patient_on_release": False,  # Safety override (live default is TRUE)
                     "reviewed_at": None,  # Safety override
-                    "fhir_resource": {"resourceType": "DocumentReference", "sourceSystem": source_system, "sha256": blob_sha256},
+                    "fhir_resource": doc_fhir,
                 },
             )
         )
 
-        # If TIFF, also create a browser-viewable PDF derivative while preserving the original TIFF
-        if file_ext in {"tif", "tiff"} and raw_bytes is not None:
-            pdf_bytes = convert_tiff_to_pdf(raw_bytes)
-            pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
-            pdf_staging = f"jobs/{job_id}/derivatives/{patient_key}/{pdf_sha[:12]}_viewing.pdf"
-            storage.put_bytes(settings.staging_container, pdf_staging, pdf_bytes, content_type="application/pdf")
-            deriv_key = f"{rec_key}:pdf_derivative"
-            deriv_target = f"patient/{patient_uuid}/migrated/{job_id}/{deriv_key.replace(':', '_')}.pdf"
-            bundle.records.append(
-                StagedRecord(
-                    target_table="fhir_documents",
-                    source_system=source_system,
-                    source_record_key=deriv_key,
-                    source_content_hash=pdf_sha,
-                    blob_staging_path=pdf_staging,
-                    blob_target_path=deriv_target,
-                    blob_content_type="application/pdf",
-                    blob_sha256=pdf_sha,
-                    row={
-                        "patient_id": patient_uuid,
-                        "status": "current",
-                        "category": rpt.get("report_class") or "clinical-document",
-                        "document_type": "tiff_pdf_viewing_derivative",
-                        "document_subtype": rpt.get("sub_class"),
-                        "document_date": ed.full_date.isoformat() if ed and ed.full_date else datetime.now(timezone.utc).isoformat(),
-                        "content_type": "application/pdf",
-                        "content_url": deriv_target,
-                        "content_size": len(pdf_bytes),
-                        "content_data": None,
-                        "content_title": f"{rpt.get('report_class') or 'Report'} (PDF Viewing Copy)",
-                        "source_author_name": rpt.get("author"),
-                        "visible_to_patient": False,
-                        "notify_patient_on_release": False,
-                        "reviewed_at": None,
-                        "fhir_resource": {
-                            "resourceType": "DocumentReference",
-                            "derivedFrom": rec_key,
-                            "originalSha256": blob_sha256,
-                            "sha256": pdf_sha,
-                        },
-                    },
+        # If valid TIFF (companion OR inline), also create a browser-viewable PDF derivative while preserving the original TIFF
+        if not quarantined and file_ext in {"tif", "tiff"} and raw_bytes is not None:
+            try:
+                pdf_bytes = convert_tiff_to_pdf(raw_bytes)
+                pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+                pdf_staging = validate_blob_path(
+                    f"jobs/{job_id}/derivatives/{safe_patient_key}/{pdf_sha[:12]}_viewing.pdf",
+                    required_prefix=f"jobs/{job_id}/",
                 )
-            )
+                storage.put_bytes(settings.staging_container, pdf_staging, pdf_bytes, content_type="application/pdf")
+                deriv_key = f"{rec_key}:pdf_derivative"
+                safe_deriv_stem = sanitize_path_segment(
+                    deriv_key.replace(":", "_"), fallback=f"document_{idx}_pdf_derivative"
+                )
+                deriv_target = validate_blob_path(
+                    f"patient/{patient_uuid}/migrated/{job_id}/{safe_deriv_stem}.pdf",
+                    required_prefix=f"patient/{patient_uuid}/migrated/{job_id}/",
+                )
+                deriv_fhir: dict[str, Any] = {
+                    "resourceType": "DocumentReference",
+                    "derivedFrom": rec_key,
+                    "originalSha256": blob_sha256,
+                    "sha256": pdf_sha,
+                }
+                _attach_partial_date(deriv_fhir, "documentDate", ed)
+                _attach_partial_date(deriv_fhir, "receiveDate", rd)
+                bundle.records.append(
+                    StagedRecord(
+                        target_table="fhir_documents",
+                        source_system=source_system,
+                        source_record_key=deriv_key,
+                        source_content_hash=pdf_sha,
+                        blob_staging_path=pdf_staging,
+                        blob_target_path=deriv_target,
+                        blob_content_type="application/pdf",
+                        blob_sha256=pdf_sha,
+                        row={
+                            "patient_id": patient_uuid,
+                            "status": "current",
+                            "category": report_class,
+                            "document_type": "tiff_pdf_viewing_derivative",
+                            "document_subtype": report_sub,
+                            "document_date": ed.full_date.isoformat() if ed and ed.full_date else None,
+                            "receive_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                            "date_entered_in_emr": None,
+                            "description": rpt.get("notes"),
+                            "content_type": "application/pdf",
+                            "content_url": deriv_target,
+                            "content_size": len(pdf_bytes),
+                            "content_data": None,
+                            "content_title": f"{rpt.get('report_class') or 'Report'} (PDF Viewing Copy)"[:500],
+                            "source_author_name": (rpt.get("author") or "")[:255] or None,
+                            "visible_to_patient": False,
+                            "notify_patient_on_release": False,
+                            "reviewed_at": None,
+                            "fhir_resource": deriv_fhir,
+                        },
+                    )
+                )
+            except Exception:
+                bundle.warnings.append(
+                    {
+                        "category": "attachments",
+                        "code": "tiff_pdf_conversion_failed",
+                        "severity": "warning",
+                        "source_path": f"{chart.source_file}/Reports[{idx}]",
+                        "raw_text": f"Could not generate PDF viewing copy for TIFF attachment {rec_key}; original TIFF preserved.",
+                    }
+                )
 
-        # If this is a PDF/TIFF lab report, also create a fhir_diagnostic_reports entry pointing to presented_form_url
-        if (rpt.get("report_class") or "").lower() == "lab" and target_blob:
-            dr_key = f"pdf_lab:{patient_key}:{rpt.get('source_id') or idx}"
+        # If this is an accepted Lab or Diagnostic Imaging/Radiology report, also stage fhir_diagnostic_reports
+        rc_low = (rpt.get("report_class") or "").strip().lower()
+        is_lab_report = rc_low in {"lab", "lab report", "laboratory"}
+        is_rad_report = any(
+            k in rc_low for k in ("diagnostic imaging", "imaging", "radiology", "x-ray", "mri", "ct scan", "ultrasound")
+        ) or rc_low == "di"
+        if not quarantined and target_blob and (is_lab_report or is_rad_report):
+            dr_prefix = "pdf_lab" if is_lab_report else "rad_report"
+            dr_key = f"{dr_prefix}:{patient_key}:{rpt.get('source_id') or idx}"
+            rpt_dr_fhir: dict[str, Any] = {
+                "resourceType": "DiagnosticReport",
+                "sourceSystem": source_system,
+                "sha256": blob_sha256,
+            }
+            _attach_partial_date(rpt_dr_fhir, "effectiveDate", ed)
+            _attach_partial_date(rpt_dr_fhir, "receiveDate", rd)
             bundle.records.append(
                 StagedRecord(
                     target_table="fhir_diagnostic_reports",
                     source_system=source_system,
                     source_record_key=dr_key,
-                    source_content_hash=_stable_hash({"pdf_lab": rpt, "sha256": blob_sha256}),
+                    source_content_hash=_stable_hash({dr_prefix: rpt, "sha256": blob_sha256}),
+                    blob_staging_path=blob_staging_path,
+                    blob_target_path=target_blob,
+                    blob_content_type=content_type,
+                    blob_sha256=blob_sha256,
                     row={
                         "patient_id": patient_uuid,
                         "status": "final",
-                        "review_status": "unreviewed",
-                        "category": "LAB",
-                        "report_class": rpt.get("report_class"),
-                        "report_sub_class": rpt.get("sub_class"),
-                        "emr_test_name": rpt.get("sub_class") or "PDF Lab Report",
+                        "review_status": "unreviewed",  # Safety invariant
+                        "category": "LAB" if is_lab_report else "RAD",
+                        "report_class": report_class,
+                        "report_sub_class": report_sub,
+                        "emr_test_name": (rpt.get("sub_class") or ("PDF Lab Report" if is_lab_report else "Radiology Report"))[:255],
+                        "performing_lab_name": (rpt.get("facility") or "")[:255] or None,
+                        "effective_date": ed.full_date.isoformat() if ed and ed.full_date else None,
+                        "receive_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                        "date_entered_in_emr": None,
+                        "notes": rpt.get("notes"),
                         "presented_form_url": target_blob,
-                        "presented_form_content_type": content_type,
-                        "visible_to_patient": False,
-                        "fhir_resource": {"resourceType": "DiagnosticReport", "sourceSystem": source_system},
+                        "presented_form_content_type": content_type[:100],
+                        "visible_to_patient": False,  # Safety invariant
+                        "fhir_resource": rpt_dr_fhir,
                     },
                 )
             )
+
+    # Validate any extracted inline base64 <Media> not referenced by a <Reports> entry so no decoded bytes escape ClamAV.
+    for ref_id, em in chart.extracted_media.items():
+        if ref_id in processed_inline_refs:
+            continue
+        unreferenced_bytes = storage.get_bytes(settings.staging_container, em.staging_path)
+        unreferenced_val = validate_attachment_bytes(unreferenced_bytes, filename=f"{ref_id}.bin")
+        safe_ref = sanitize_path_segment(ref_id, fallback="inline")
+        q_path = validate_blob_path(
+            f"jobs/{job_id}/quarantine/{safe_patient_key}/{em.sha256[:12]}_{safe_ref}.bin",
+            required_prefix=f"jobs/{job_id}/",
+        )
+        storage.put_bytes(
+            settings.staging_container,
+            q_path,
+            unreferenced_bytes,
+            content_type="application/octet-stream",
+        )
+        storage.delete_blob(settings.staging_container, em.staging_path)
+        warn_severity = (
+            "blocking"
+            if unreferenced_val.reason_code in {"malware_scanner_unavailable", "malware_scanner_error"}
+            else "warning"
+        )
+        bundle.warnings.append(
+            {
+                "category": "attachments",
+                "code": unreferenced_val.reason_code or "unreferenced_inline_media_quarantined",
+                "severity": warn_severity,
+                "source_path": f"{chart.source_file}/Media[{ref_id}]",
+                "raw_text": (
+                    f"{unreferenced_val.message or 'Unreferenced inline <Media> quarantined.'} "
+                    f"(sha256={em.sha256}, size={em.size_bytes}, quarantine_path={q_path})"
+                ),
+            }
+        )
 
     # 12. Measurements / Vitals -> fhir_observations + cdm_flowsheet_entries
     for idx, msr in enumerate(chart.measurements):
@@ -912,12 +1421,21 @@ def map_patient_chart(
             msr.get("date", {}).get("year_only"),
         )
         si_items = normalize_vital_to_si(msr.get("type") or "", msr.get("value") or "", msr.get("unit"))
+        partial_note = f"Partial date: {md.raw_text}" if md and md.full_date is None and md.raw_text else None
+        cdm_notes = " | ".join(p for p in (msr.get("notes"), partial_note) if p) or None
         for sub_idx, si in enumerate(si_items):
             obs_key = (
                 f"vital:{patient_key}:{msr['source_id']}:{sub_idx}"
                 if msr.get("source_id")
                 else _fallback_key("vital", patient_key, msr.get("type"), msr.get("value"), idx, sub_idx)
             )
+            vital_fhir: dict[str, Any] = {
+                "resourceType": "Observation",
+                "rawValue": si.get("raw_value"),
+                "rawUnit": si.get("raw_unit"),
+                "sourceSystem": source_system,
+            }
+            _attach_partial_date(vital_fhir, "effectiveDateTime", md)
             bundle.records.append(
                 StagedRecord(
                     target_table="fhir_observations",
@@ -932,17 +1450,13 @@ def map_patient_chart(
                         "code_value": si.get("code_value"),
                         "code_display": si.get("code_display"),
                         "code_text": si.get("code_text"),
-                        "effective_datetime": md.full_date.isoformat() if md and md.full_date else datetime.now(timezone.utc).isoformat(),
+                        "effective_datetime": md.full_date.isoformat() if md and md.full_date else None,
                         "value_quantity_value": si.get("value_numeric"),
                         "value_quantity_unit": si.get("unit"),
                         "value_string": si.get("value_string"),
                         "value_type": "quantity" if si.get("value_numeric") is not None else "string",
-                        "fhir_resource": {
-                            "resourceType": "Observation",
-                            "rawValue": si.get("raw_value"),
-                            "rawUnit": si.get("raw_unit"),
-                            "sourceSystem": source_system,
-                        },
+                        "notes": msr.get("notes"),
+                        "fhir_resource": vital_fhir,
                     },
                 )
             )
@@ -952,7 +1466,7 @@ def map_patient_chart(
                     target_table="cdm_flowsheet_entries",
                     source_system=source_system,
                     source_record_key=cdm_key,
-                    source_content_hash=_stable_hash({"cdm": si}),
+                    source_content_hash=_stable_hash({"cdm": si, "notes": cdm_notes, "date": md.raw_text if md else None}),
                     row={
                         "patient_id": patient_uuid,
                         "flowsheet_type": "vitals",
@@ -960,7 +1474,8 @@ def map_patient_chart(
                         "element_name": (si.get("code_display") or msr.get("type") or "Measurement")[:255],
                         "value_numeric": si.get("value_numeric"),
                         "value_string": si.get("value_string") or f"{si.get('raw_value')} {si.get('raw_unit') or ''}".strip(),
-                        "entry_date": md.full_date.isoformat() if md and md.full_date else datetime.now(timezone.utc).isoformat(),
+                        "entry_date": md.full_date.isoformat() if md and md.full_date else None,
+                        "notes": cdm_notes,
                     },
                 )
             )
@@ -972,10 +1487,32 @@ def map_patient_chart(
             if apt.get("source_id")
             else _fallback_key("appointment", patient_key, apt.get("date"), apt.get("time"), idx)
         )
+        dp = apt.get("date_parts") or {}
+        apt_d = parse_partial_date(
+            dp.get("full") or (apt.get("date") if apt.get("date") and len(str(apt.get("date"))) >= 10 else None),
+            dp.get("year_month") or (apt.get("date") if apt.get("date") and len(str(apt.get("date"))) == 7 else None),
+            dp.get("year_only") or (apt.get("date") if apt.get("date") and len(str(apt.get("date"))) == 4 else None),
+        )
         start_iso = None
-        if apt.get("date"):
+        if apt_d and apt_d.full_date:
             t = apt.get("time") or "09:00"
-            start_iso = f"{apt['date'][:10]}T{t[:5]}:00+00:00"
+            start_iso = f"{apt_d.full_date.isoformat()}T{t[:5]}:00+00:00"
+        apt_fhir: dict[str, Any] = {"resourceType": "Appointment", "source": "cds_xml", "sourceSystem": source_system}
+        _attach_partial_date(apt_fhir, "startDateTime", apt_d)
+        if apt.get("provider") or apt.get("provider_ohip_id"):
+            apt_fhir["provider"] = {"name": apt.get("provider"), "ohip_id": apt.get("provider_ohip_id")}
+            bundle.warnings.append(
+                {
+                    "category": "appointments",
+                    "code": "unmapped_clinical_field",
+                    "severity": "warning",
+                    "source_path": f"{chart.source_file}/Appointments[{idx}]/Provider",
+                    "raw_text": (
+                        f"Appointment provider not linked to fhir_practitioners FK (preserved in fhir_resource): "
+                        f"name={apt.get('provider') or ''}, ohip={apt.get('provider_ohip_id') or ''}"
+                    ),
+                }
+            )
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_appointments",
@@ -992,7 +1529,7 @@ def map_patient_chart(
                     "requires_payment": False,  # Safety override (live default is TRUE)
                     "auto_assigned_doctor": False,  # Safety override (live default is TRUE)
                     "appointment_notes": apt.get("notes"),
-                    "fhir_resource": {"resourceType": "Appointment", "source": "cds_xml", "sourceSystem": source_system},
+                    "fhir_resource": apt_fhir,
                 },
             )
         )

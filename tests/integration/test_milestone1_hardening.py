@@ -82,6 +82,8 @@ def test_acceptance_1_crash_recovery_mid_cutover(clean_databases):
         )
         sconn.commit()
         recon = run_dry_run_pipeline(sconn, econn, job_id=job["id"], actor_id=clinician.id, actor_role=clinician.role)
+        with sconn.cursor() as cur:
+            cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job["id"]),))
         record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=recon["scope_gaps"])
         sconn.commit()
 

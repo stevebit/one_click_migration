@@ -127,7 +127,7 @@ def test_full_six_stage_ps_suite_lifecycle(clean_databases, caplog):
     assert "attachments/orphan_unreferenced.pdf" in recon["orphaned_attachments"]
     assert any("PAP" in g for g in recon["scope_gaps"])
 
-    # Side-by-side clinician validation UI works and audits view
+    # Side-by-side clinician validation UI works and audits view (and marks sample_reviewed=true)
     assert client.get(f"/ui/jobs/{job_id}", headers=clinician_h).status_code == 200
     first_sample_id = recon["sample_patient_ids"][0]
     r_side = client.get(f"/ui/jobs/{job_id}/patients/{first_sample_id}", headers=clinician_h)
@@ -136,6 +136,19 @@ def test_full_six_stage_ps_suite_lifecycle(clean_databases, caplog):
 
     # Acceptance Criterion 7: Cutover CANNOT run without Sign-off 1
     assert client.post(f"/api/jobs/{job_id}/cutover", headers=ops_h).status_code == 400
+
+    # Sign-off 1 MUST be blocked until ALL selected sample charts have been reviewed by a clinician
+    r_so1_unreviewed = client.post(
+        f"/api/jobs/{job_id}/cutover-signoff",
+        json={"acknowledged_scope_limits": recon["scope_gaps"], "notes": "Premature sign-off"},
+        headers=clinician_h,
+    )
+    assert r_so1_unreviewed.status_code == 400
+    assert r_so1_unreviewed.json()["detail"] == "unreviewed_sample_charts"
+
+    # Clinician reviews remaining sample charts
+    for pid in recon["sample_patient_ids"][1:]:
+        assert client.get(f"/ui/jobs/{job_id}/patients/{pid}", headers=clinician_h).status_code == 200
 
     # Northstar operator CANNOT sign for clinic
     assert (
@@ -147,7 +160,7 @@ def test_full_six_stage_ps_suite_lifecycle(clean_databases, caplog):
         == 403
     )
 
-    # Clinician signs Sign-off 1 (Cutover Authorization)
+    # Clinician signs Sign-off 1 (Cutover Authorization) after reviewing all sample charts
     r_so1 = client.post(
         f"/api/jobs/{job_id}/cutover-signoff",
         json={"acknowledged_scope_limits": recon["scope_gaps"], "notes": "Reviewed all 4 sample charts."},

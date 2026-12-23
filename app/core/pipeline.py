@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
+import os
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -17,8 +18,10 @@ from app.adapters import get_adapter
 from app.adapters.bulk_pdf.adapter import BulkPDFAdapter
 from app.config import get_settings
 from app.core.archive import GENERATED_ARCHIVE_DISCLAIMER, generate_legacy_chart_pdf
+from app.core.attachments import validate_attachment_bytes
 from app.core.audit import write_staging_audit
 from app.core.cds_parser import UnsafeXMLError, parse_cds_patient_xml
+from app.core.cutover_writer import PreflightError
 from app.core.deduplicator import IntraJobPatientIndex, match_patient_in_enclave
 from app.core.encryption import FieldEncryptor
 from app.core.fhir_mapper import StagedRecord, map_patient_chart
@@ -29,8 +32,75 @@ from app.core.jobs import (
     transition_job,
     try_acquire_job_lock,
 )
-from app.core.upload import StorageBackend, get_storage, scan_job_files
+from app.core.upload import (
+    SecurityScanError,
+    StorageBackend,
+    cleanup_job_scratch,
+    get_job_scratch_dir,
+    get_storage,
+    sanitize_blob_filename,
+    sanitize_path_segment,
+    scan_job_files,
+    validate_blob_path,
+)
 from app.core.validator import build_reconciliation_report
+from app.db.session import get_clinic_enclave_meta
+
+
+def verify_enclave_clinic_binding(
+    staging_c: psycopg.Connection,
+    enclave_c: psycopg.Connection,
+    *,
+    clinic_id: UUID | str,
+) -> dict[str, Any]:
+    """Verify target enclave DB belongs to clinic_id BEFORE querying target enclave fhir_patients."""
+    clinic_meta = get_clinic_enclave_meta(staging_c, clinic_id)
+    expected_enclave_id = (clinic_meta.get("enclave_identifier") or "").strip()
+    if not expected_enclave_id:
+        raise PreflightError("clinic_enclave_identifier_missing")
+
+    with enclave_c.cursor() as ecur:
+        ecur.execute("SELECT to_regclass('public.enclave_clinic_binding') AS tbl")
+        tbl_row = ecur.fetchone()
+        has_binding_tbl = bool(tbl_row and tbl_row["tbl"] is not None)
+        if has_binding_tbl:
+            ecur.execute(
+                "SELECT clinic_id, enclave_identifier FROM public.enclave_clinic_binding WHERE id = 1"
+            )
+            binding = ecur.fetchone()
+            if binding is not None:
+                if (
+                    str(binding["clinic_id"]) != str(clinic_id)
+                    or (binding["enclave_identifier"] or "").strip() != expected_enclave_id
+                ):
+                    raise PreflightError("enclave_clinic_identity_mismatch")
+
+        # Fallback cross-clinic guard when binding row is absent: check migration_job_id provenance only (no PHI).
+        ecur.execute("SELECT to_regclass('public.fhir_patients') AS tbl")
+        pat_tbl_row = ecur.fetchone()
+        if pat_tbl_row and pat_tbl_row["tbl"] is not None:
+            ecur.execute(
+                "SELECT DISTINCT migration_job_id FROM public.fhir_patients WHERE migration_job_id IS NOT NULL"
+            )
+            enclave_job_ids = [str(r["migration_job_id"]) for r in ecur.fetchall()]
+        else:
+            enclave_job_ids = []
+
+    if enclave_job_ids:
+        with staging_c.cursor() as scur:
+            scur.execute(
+                "SELECT DISTINCT clinic_id FROM public.migration_jobs WHERE id = ANY(%s::uuid[])",
+                (enclave_job_ids,),
+            )
+            other_clinics = [
+                str(r["clinic_id"])
+                for r in scur.fetchall()
+                if str(r["clinic_id"]) != str(clinic_id)
+            ]
+        if other_clinics:
+            raise PreflightError("enclave_clinic_identity_mismatch")
+
+    return clinic_meta
 
 
 def _insert_staged_record(
@@ -119,13 +189,12 @@ def run_dry_run_pipeline(
     actor_role: str | None = None,
     storage: StorageBackend | None = None,
     encryptor: FieldEncryptor | None = None,
-    enable_ai_suggestions: bool = False,
+    enable_ai_suggestions: bool | None = None,
     _lock_held: bool = False,
 ) -> dict[str, Any]:
     """Run Stages 1 (scan) -> 2 (parse) -> 3 (map & zero-drop) -> 4 (reconcile & sample selection)."""
     settings = get_settings()
     storage = storage or get_storage()
-    encryptor = encryptor or FieldEncryptor()
 
     acquired_here = False
     if not _lock_held:
@@ -146,6 +215,7 @@ def run_dry_run_pipeline(
             settings=settings,
         )
     finally:
+        cleanup_job_scratch(job_id)
         if acquired_here:
             release_job_lock(staging_c, job_id)
 
@@ -158,8 +228,8 @@ def _run_dry_run_pipeline_locked(
     actor_id: UUID | str | None,
     actor_role: str | None,
     storage: StorageBackend,
-    encryptor: FieldEncryptor,
-    enable_ai_suggestions: bool,
+    encryptor: FieldEncryptor | None,
+    enable_ai_suggestions: bool | None,
     settings: Any,
 ) -> dict[str, Any]:
     # Unified locking order everywhere: lock migration_jobs row FIRST before touching migration_files.
@@ -181,12 +251,23 @@ def _run_dry_run_pipeline_locked(
             if job["status"] in {"parsed", "mapped"}:
                 staging_c.rollback()
                 raise JobAlreadyProcessingError("job_already_processing")
-            if job["status"] not in {"uploaded", "scanned"}:
+            if job["status"] not in {"uploaded", "queued_dry_run", "scanned"}:
                 staging_c.rollback()
                 raise ValueError(f"invalid_job_status_for_dry_run:{job['status']}")
 
+            if enable_ai_suggestions is not None and bool(enable_ai_suggestions) != bool(job.get("enable_ai_suggestions", False)):
+                with staging_c.cursor() as cur:
+                    cur.execute(
+                        "UPDATE public.migration_jobs SET enable_ai_suggestions = %s WHERE id = %s",
+                        (bool(enable_ai_suggestions), str(job_id)),
+                    )
+                job["enable_ai_suggestions"] = bool(enable_ai_suggestions)
+
+            # Verify enclave_clinic_binding BEFORE scanning/querying target enclave fhir_patients
+            verify_enclave_clinic_binding(staging_c, enclave_c, clinic_id=clinic_id)
+
             # Stage 1: Scan uploaded files while holding job row lock (migration_jobs -> migration_files order)
-            if job["status"] == "uploaded":
+            if job["status"] in {"uploaded", "queued_dry_run"}:
                 scan_job_files(
                     staging_c,
                     job_id=job_id,
@@ -200,6 +281,19 @@ def _run_dry_run_pipeline_locked(
                 )
                 staging_c.commit()
             else:
+                # Defense-in-depth for already-'scanned' jobs: refuse if any file is missing or not 'clean'
+                with staging_c.cursor() as cur:
+                    cur.execute(
+                        "SELECT count(*) AS total_cnt, count(*) FILTER (WHERE scan_status != 'clean') AS unclean_cnt FROM public.migration_files WHERE job_id = %s",
+                        (str(job_id),),
+                    )
+                    counts = cur.fetchone()
+                if not counts or int(counts["total_cnt"]) == 0:
+                    staging_c.rollback()
+                    raise SecurityScanError("no_files_uploaded")
+                if int(counts["unclean_cnt"]) > 0:
+                    staging_c.rollback()
+                    raise SecurityScanError("unscanned_files_present")
                 staging_c.commit()
             break
         except psycopg.errors.DeadlockDetected:
@@ -211,6 +305,12 @@ def _run_dry_run_pipeline_locked(
 
     assert job is not None
     clinic_id = job["clinic_id"]
+    effective_ai_suggestions = (
+        bool(job.get("enable_ai_suggestions", False))
+        if enable_ai_suggestions is None
+        else bool(enable_ai_suggestions)
+    )
+    encryptor = encryptor or FieldEncryptor.for_clinic_id(staging_c, clinic_id)
     adapter = get_adapter(job["adapter_name"])
 
     # Load uploaded file records
@@ -224,46 +324,125 @@ def _run_dry_run_pipeline_locked(
     readme_bytes: bytes | None = None
 
     # Branch: Bulk PDF Fallback (Milestone 3) vs Standard CDS XML (Milestones 1-3)
+    scratch_dir = get_job_scratch_dir(job_id)
     if job["mode"] == "bulk_pdf" or isinstance(adapter, BulkPDFAdapter):
         bulk_adapter = BulkPDFAdapter()
         pdf_zip_file = files_by_role.get("bulk_pdf_zip") or files_by_role.get("cds_zip")
         pl_file = files_by_role.get("patient_list_csv")
         if not pdf_zip_file or not pl_file:
             raise ValueError("bulk_pdf_requires_zip_and_patient_list")
-        pdf_zip_bytes = storage.get_bytes(settings.staging_container, pdf_zip_file["storage_path"])
         pl_bytes = storage.get_bytes(settings.staging_container, pl_file["storage_path"])
-
-        patients_meta, records, ai_suggestions = bulk_adapter.process_bulk_pdf_package(
-            job_id=str(job_id),
-            pdf_zip_bytes=pdf_zip_bytes,
-            patient_list_bytes=pl_bytes,
-            encryptor=encryptor,
-            storage=storage,
-            enable_ai_suggestions=enable_ai_suggestions,
-        )
+        tmp_fd, tmp_zip_name = tempfile.mkstemp(prefix="bulk_pdf_", suffix=".zip", dir=str(scratch_dir))
+        os.close(tmp_fd)
+        tmp_zip_path = Path(tmp_zip_name)
+        try:
+            storage.download_to_file(settings.staging_container, pdf_zip_file["storage_path"], tmp_zip_path)
+            patients_meta, records, ai_suggestions, bulk_warnings = bulk_adapter.process_bulk_pdf_package(
+                job_id=str(job_id),
+                pdf_zip_path=tmp_zip_path,
+                patient_list_bytes=pl_bytes,
+                encryptor=encryptor,
+                storage=storage,
+                enable_ai_suggestions=effective_ai_suggestions,
+            )
+        finally:
+            tmp_zip_path.unlink(missing_ok=True)
         transition_job(staging_c, job_id=job_id, to_status="parsed", actor_id=actor_id, actor_role=actor_role)
 
         pat_key_to_staging_id: dict[str, str] = {}
+        intra_index = IntraJobPatientIndex()
         for pm in patients_meta:
             demo = pm["demographics"]
+            hin_blind = encryptor.health_card_blind_index(demo.get("hin"))
             dedup = match_patient_in_enclave(
                 enclave_c,
                 hin=demo.get("hin"),
                 birth_date=demo.get("dob"),
                 family_name=demo.get("last_name"),
                 given_name=demo.get("first_name"),
-                gender=None,
+                gender=demo.get("gender") or None,
                 encryptor=encryptor,
             )
+            intra = intra_index.match(
+                hin_blind_index=hin_blind,
+                birth_date=demo.get("dob"),
+                family_name=demo.get("last_name"),
+                given_name=demo.get("first_name"),
+                gender=demo.get("gender") or None,
+                email=demo.get("email") or None,
+            )
+
+            effective_dedup_status = dedup.status
+            matched_enclave_id = dedup.matched_enclave_patient_id
+            risk_score = 0
+            risk_reasons: list[str] = []
+            pat_warnings: list[dict[str, Any]] = []
+
+            if dedup.status == "conflict":
+                risk_score += 50
+                risk_reasons.append("patient_dedup_conflict")
+                pat_warnings.append(
+                    {
+                        "category": "demographics",
+                        "code": "patient_hin_dob_conflict",
+                        "severity": "blocking",
+                        "source_path": pm["source_file"],
+                        "raw_text": f"HIN+DOB matches enclave patient but name/sex conflicts ({dedup.reason}).",
+                    }
+                )
+            elif dedup.status == "probable_match":
+                risk_score += 20
+                risk_reasons.append("probable_duplicate")
+                pat_warnings.append(
+                    {
+                        "category": "demographics",
+                        "code": "patient_probable_duplicate",
+                        "severity": "warning",
+                        "source_path": pm["source_file"],
+                        "raw_text": "Probable match on Name+DOB+Sex without HIN; requires human review (not auto-merged).",
+                    }
+                )
+
+            if intra.status != "new":
+                if effective_dedup_status == "new" or intra.status == "conflict":
+                    effective_dedup_status = intra.status
+                    if dedup.status == "new":
+                        matched_enclave_id = None
+                risk_score += 50 if intra.status == "conflict" else (30 if intra.status == "exact_match" else 20)
+                if intra.reason:
+                    risk_reasons.append(intra.reason)
+                if intra.duplicate_email and intra.reason != "intra_job_duplicate_email":
+                    risk_reasons.append("intra_job_duplicate_email")
+                if intra.matched_patient_key:
+                    risk_reasons.append(f"matched_staged_patient:{intra.matched_patient_key}")
+                pat_warnings.append(
+                    {
+                        "category": "demographics",
+                        "code": intra.reason or "intra_job_duplicate_patient",
+                        "severity": "blocking",
+                        "source_path": pm["source_file"],
+                        "raw_text": (
+                            f"Intra-job duplicate ({intra.status}: {intra.reason}) matches staged patient "
+                            f"key={intra.matched_patient_key} (staging_id={intra.matched_staging_id}). "
+                            f"Requires clinician resolution before sign-off (never auto-merged)."
+                        ),
+                    }
+                )
+
             with staging_c.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO public.migration_patients (
                         job_id, clinic_id, source_file, source_patient_key, source_content_hash,
                         parse_status, dedup_status, matched_enclave_patient_id,
-                        hin_blind_index, encrypted_demographics,
+                        hin_blind_index, demographic_match_key, risk_score, risk_reasons,
+                        encrypted_demographics,
                         archive_blob_path, archive_sha256, archive_source
-                    ) VALUES (%s, %s, %s, %s, %s, 'parsed', %s, %s, %s, %s, %s, %s, %s)
+                    ) VALUES (%s, %s, %s, %s, %s, 'parsed', %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+                    ON CONFLICT (job_id, source_patient_key) DO UPDATE SET
+                        source_content_hash = EXCLUDED.source_content_hash,
+                        risk_score = EXCLUDED.risk_score,
+                        risk_reasons = EXCLUDED.risk_reasons
                     RETURNING id
                     """,
                     (
@@ -272,9 +451,14 @@ def _run_dry_run_pipeline_locked(
                         pm["source_file"],
                         pm["source_patient_key"],
                         pm["source_content_hash"],
-                        dedup.status,
-                        str(dedup.matched_enclave_patient_id) if dedup.matched_enclave_patient_id else None,
-                        encryptor.health_card_blind_index(demo.get("hin")),
+                        effective_dedup_status,
+                        str(matched_enclave_id) if matched_enclave_id else None,
+                        hin_blind,
+                        encryptor.demographic_match_key(
+                            demo.get("last_name"), demo.get("first_name"), demo.get("dob"), demo.get("gender")
+                        ),
+                        risk_score,
+                        json.dumps(risk_reasons),
                         encryptor.encrypt_json(demo),
                         pm["archive_blob_path"],
                         pm["archive_sha256"],
@@ -284,10 +468,41 @@ def _run_dry_run_pipeline_locked(
                 pid_staging = str(cur.fetchone()["id"])
             pat_key_to_staging_id[pm["source_patient_key"]] = pid_staging
             patient_key_to_uuid[pm["source_patient_key"]] = pm["patient_uuid"]
+            intra_index.register(
+                patient_key=pm["source_patient_key"],
+                staging_id=pid_staging,
+                hin_blind_index=hin_blind,
+                birth_date=demo.get("dob"),
+                family_name=demo.get("last_name"),
+                given_name=demo.get("first_name"),
+                gender=demo.get("gender") or None,
+                email=demo.get("email") or None,
+            )
+            for pw in pat_warnings:
+                _insert_warning(
+                    staging_c,
+                    job_id=job_id,
+                    clinic_id=clinic_id,
+                    patient_staging_id=pid_staging,
+                    warning=pw,
+                    encryptor=encryptor,
+                )
+
+        for bw in bulk_warnings:
+            pkey_w = bw.get("source_patient_key")
+            _insert_warning(
+                staging_c,
+                job_id=job_id,
+                clinic_id=clinic_id,
+                patient_staging_id=pat_key_to_staging_id.get(pkey_w) if pkey_w else None,
+                warning=bw,
+                encryptor=encryptor,
+            )
 
         doc_key_to_rec_id: dict[str, str] = {}
         for rec in records:
-            pkey = rec.source_record_key.split(":", 1)[1] if ":" in rec.source_record_key else None
+            parts_k = rec.source_record_key.split(":")
+            pkey = parts_k[1] if len(parts_k) >= 2 else None
             rec_id = _insert_staged_record(
                 staging_c,
                 job_id=job_id,
@@ -323,360 +538,456 @@ def _run_dry_run_pipeline_locked(
         transition_job(staging_c, job_id=job_id, to_status="mapped", actor_id=actor_id, actor_role=actor_role)
         staging_c.commit()
     else:
-        # Standard CDS 5.1/5.2 XML streaming pipeline (one patient XML at a time)
+        # Standard CDS 5.1/5.2 XML streaming pipeline (disk-backed ZIP, one patient XML at a time)
         cds_zip_file = files_by_role.get("cds_zip")
         if not cds_zip_file:
             raise ValueError("missing_cds_zip_upload")
-        zip_bytes = storage.get_bytes(settings.staging_container, cds_zip_file["storage_path"])
+        tmp_fd, tmp_zip_name = tempfile.mkstemp(prefix="cds_export_", suffix=".zip", dir=str(scratch_dir))
+        os.close(tmp_fd)
+        tmp_zip_path = Path(tmp_zip_name)
+        try:
+            storage.download_to_file(settings.staging_container, cds_zip_file["storage_path"], tmp_zip_path)
+            with zipfile.ZipFile(tmp_zip_path, "r") as zf:
+                members = [m for m in zf.infolist() if not m.is_dir()]
+                zip_member_index = {m.filename.replace("\\", "/").lower(): m.filename for m in members}
+                xml_members = [m for m in members if m.filename.lower().endswith(".xml")]
+                attachment_members = {
+                    m.filename
+                    for m in members
+                    if not m.filename.lower().endswith(".xml")
+                    and Path(m.filename).name.lower() != "readme.txt"
+                }
 
-        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-            members = [m for m in zf.infolist() if not m.is_dir()]
-            zip_member_index = {m.filename.replace("\\", "/").lower(): m.filename for m in members}
-            xml_members = [m for m in members if m.filename.lower().endswith(".xml")]
-            attachment_members = {
-                m.filename
-                for m in members
-                if not m.filename.lower().endswith(".xml")
-                and Path(m.filename).name.lower() != "readme.txt"
-            }
+                for m in members:
+                    if Path(m.filename).name.lower() == "readme.txt":
+                        readme_bytes = zf.read(m)
+                        break
 
-            for m in members:
-                if Path(m.filename).name.lower() == "readme.txt":
-                    readme_bytes = zf.read(m)
-                    break
+                referenced_companions: set[str] = set()
+                seen_patient_keys: set[str] = set()
+                intra_index = IntraJobPatientIndex()
 
-            referenced_companions: set[str] = set()
-            seen_patient_keys: set[str] = set()
-            intra_index = IntraJobPatientIndex()
+                # Stage 2 & 3: Stream one patient XML at a time (never hold entire clinic in RAM)
+                for member in xml_members:
+                    raw_xml = zf.read(member)
+                    try:
+                        chart = parse_cds_patient_xml(
+                            raw_xml,
+                            source_file=member.filename,
+                            job_id=str(job_id),
+                            storage=storage,
+                        )
+                        chart = adapter.normalize_chart_quirks(chart)
+                    except UnsafeXMLError as exc:
+                        # XML entity/DTD attack is a security failure for the job
+                        transition_job(
+                            staging_c,
+                            job_id=job_id,
+                            to_status="failed",
+                            actor_id=actor_id,
+                            actor_role=actor_role,
+                            error_code=exc.code,
+                        )
+                        staging_c.commit()
+                        raise
+                    except Exception:
+                        # BUILD_SPEC 4.2: One unreadable patient file must not stop the job;
+                        # list as failed and block sign-off until resolved or explicitly accepted.
+                        fallback_key = Path(member.filename).stem
+                        with staging_c.cursor() as cur:
+                            cur.execute(
+                                """
+                                INSERT INTO public.migration_patients (
+                                    job_id, clinic_id, source_file, source_patient_key,
+                                    source_content_hash, parse_status, error_code
+                                ) VALUES (%s, %s, %s, %s, %s, 'failed', 'xml_parse_error')
+                                ON CONFLICT (job_id, source_patient_key) DO UPDATE SET
+                                    parse_status = 'failed', error_code = 'xml_parse_error'
+                                """,
+                                (
+                                    str(job_id),
+                                    str(clinic_id),
+                                    member.filename,
+                                    fallback_key,
+                                    hashlib.sha256(raw_xml).hexdigest(),
+                                ),
+                            )
+                        continue
 
-            # Stage 2 & 3: Stream one patient XML at a time (never hold entire clinic in RAM)
-            for member in xml_members:
-                raw_xml = zf.read(member)
-                try:
-                    chart = parse_cds_patient_xml(
-                        raw_xml,
-                        source_file=member.filename,
+                    demo = chart.demographics
+                    hin_blind = encryptor.health_card_blind_index(demo.get("health_card_number"))
+                    dedup = match_patient_in_enclave(
+                        enclave_c,
+                        hin=demo.get("health_card_number"),
+                        birth_date=demo.get("birth_date"),
+                        family_name=demo.get("family_name"),
+                        given_name=demo.get("given_name"),
+                        gender=demo.get("gender"),
+                        encryptor=encryptor,
+                    )
+                    intra = intra_index.match(
+                        hin_blind_index=hin_blind,
+                        birth_date=demo.get("birth_date"),
+                        family_name=demo.get("family_name"),
+                        given_name=demo.get("given_name"),
+                        gender=demo.get("gender"),
+                        email=demo.get("email"),
+                    )
+                    existing_uuid = (
+                        str(dedup.matched_enclave_patient_id)
+                        if dedup.status == "exact_match" and dedup.matched_enclave_patient_id and intra.status == "new"
+                        else None
+                    )
+
+                    bundle = map_patient_chart(
+                        chart,
                         job_id=str(job_id),
+                        source_system=adapter.source_system,
+                        encryptor=encryptor,
                         storage=storage,
+                        zip_member_index=zip_member_index,
+                        companion_loader=lambda name: zf.read(name),
+                        existing_patient_id=existing_uuid,
                     )
-                    chart = adapter.normalize_chart_quirks(chart)
-                except UnsafeXMLError as exc:
-                    # XML entity/DTD attack is a security failure for the job
-                    transition_job(
-                        staging_c,
-                        job_id=job_id,
-                        to_status="failed",
-                        actor_id=actor_id,
-                        actor_role=actor_role,
-                        error_code=exc.code,
+                    referenced_companions.update(bundle.referenced_companions)
+                    seen_patient_keys.add(bundle.patient_key)
+                    patient_key_to_uuid[bundle.patient_key] = bundle.patient_uuid
+
+                    effective_dedup_status = dedup.status
+                    matched_enclave_id = dedup.matched_enclave_patient_id
+
+                    if dedup.status == "conflict":
+                        bundle.risk_score += 50
+                        bundle.risk_reasons.append("patient_dedup_conflict")
+                        bundle.warnings.append(
+                            {
+                                "category": "demographics",
+                                "code": "patient_hin_dob_conflict",
+                                "severity": "blocking",
+                                "source_path": chart.source_file,
+                                "raw_text": f"HIN+DOB matches enclave patient but name/sex conflicts ({dedup.reason}).",
+                            }
+                        )
+                    elif dedup.status == "probable_match":
+                        bundle.risk_score += 20
+                        bundle.risk_reasons.append("probable_duplicate")
+                        bundle.warnings.append(
+                            {
+                                "category": "demographics",
+                                "code": "patient_probable_duplicate",
+                                "severity": "warning",
+                                "source_path": chart.source_file,
+                                "raw_text": "Probable match on Name+DOB+Sex without HIN; requires human review (not auto-merged).",
+                            }
+                        )
+
+                    if intra.status != "new":
+                        if effective_dedup_status == "new" or intra.status == "conflict":
+                            effective_dedup_status = intra.status
+                            if dedup.status == "new":
+                                matched_enclave_id = None
+                        if intra.status == "conflict":
+                            bundle.risk_score += 50
+                        elif intra.status == "exact_match":
+                            bundle.risk_score += 30
+                        else:
+                            bundle.risk_score += 20
+                        if intra.reason:
+                            bundle.risk_reasons.append(intra.reason)
+                        if intra.duplicate_email and intra.reason != "intra_job_duplicate_email":
+                            bundle.risk_reasons.append("intra_job_duplicate_email")
+                        if intra.matched_patient_key:
+                            bundle.risk_reasons.append(f"matched_staged_patient:{intra.matched_patient_key}")
+                        bundle.warnings.append(
+                            {
+                                "category": "demographics",
+                                "code": intra.reason or "intra_job_duplicate_patient",
+                                "severity": "blocking",
+                                "source_path": chart.source_file,
+                                "raw_text": (
+                                    f"Intra-job duplicate ({intra.status}: {intra.reason}) matches staged patient "
+                                    f"key={intra.matched_patient_key} (staging_id={intra.matched_staging_id}). "
+                                    f"Requires clinician resolution before sign-off (never auto-merged)."
+                                ),
+                            }
+                        )
+
+                    safe_pkey = sanitize_path_segment(bundle.patient_key, fallback="patient")
+
+                    # Legacy PDF Chart Archive: clinic-supplied if present in zip (strictly validated), else generated with disclaimer
+                    clinic_pdf_member = None
+                    for cand in attachment_members:
+                        if Path(cand).name.lower() == f"{bundle.patient_key.lower()}_chart.pdf":
+                            clinic_pdf_member = cand
+                            break
+                    if clinic_pdf_member:
+                        referenced_companions.add(clinic_pdf_member)
+                        raw_clinic_pdf = zf.read(clinic_pdf_member)
+                        pdf_val = validate_attachment_bytes(
+                            raw_clinic_pdf,
+                            declared_ext="pdf",
+                            filename=clinic_pdf_member,
+                        )
+                        if pdf_val.accepted and not pdf_val.quarantine and pdf_val.normalized_ext == "pdf":
+                            arch_bytes = raw_clinic_pdf
+                            arch_sha = hashlib.sha256(arch_bytes).hexdigest()
+                            arch_source = "clinic_supplied"
+                        else:
+                            q_sha = hashlib.sha256(raw_clinic_pdf).hexdigest()
+                            q_name = sanitize_blob_filename(clinic_pdf_member, fallback=f"{safe_pkey}_chart.pdf")
+                            q_path = validate_blob_path(
+                                f"jobs/{job_id}/quarantine/{safe_pkey}/{q_sha[:12]}_{q_name}",
+                                required_prefix=f"jobs/{job_id}/",
+                            )
+                            storage.put_bytes(
+                                settings.staging_container,
+                                q_path,
+                                raw_clinic_pdf,
+                                content_type="application/octet-stream",
+                            )
+                            bundle.risk_score += 10
+                            bundle.risk_reasons.append("quarantined_clinic_chart_pdf")
+                            warn_severity = (
+                                "blocking"
+                                if pdf_val.reason_code in {"malware_scanner_unavailable", "malware_scanner_error"}
+                                else "warning"
+                            )
+                            bundle.warnings.append(
+                                {
+                                    "category": "attachments",
+                                    "code": pdf_val.reason_code or "invalid_clinic_chart_pdf",
+                                    "severity": warn_severity,
+                                    "source_path": clinic_pdf_member,
+                                    "raw_text": (
+                                        f"Clinic-supplied legacy chart PDF rejected and quarantined: "
+                                        f"{pdf_val.message or 'Invalid or hostile PDF payload.'} "
+                                        f"(sha256={q_sha}, size={len(raw_clinic_pdf)}, quarantine_path={q_path})"
+                                    ),
+                                }
+                            )
+                            arch_bytes, arch_sha = generate_legacy_chart_pdf(chart, source_system=adapter.source_system)
+                            arch_source = "generated"
+                    else:
+                        arch_bytes, arch_sha = generate_legacy_chart_pdf(chart, source_system=adapter.source_system)
+                        arch_source = "generated"
+
+                    arch_staging_path = validate_blob_path(
+                        f"jobs/{job_id}/archives/{safe_pkey}/legacy_chart_archive.pdf",
+                        required_prefix=f"jobs/{job_id}/",
                     )
-                    staging_c.commit()
-                    raise
-                except Exception:
-                    # BUILD_SPEC 4.2: One unreadable patient file must not stop the job;
-                    # list as failed and block sign-off until resolved or explicitly accepted.
-                    fallback_key = Path(member.filename).stem
+                    arch_target_path = validate_blob_path(
+                        f"patient/{bundle.patient_uuid}/migrated/{job_id}/legacy_chart_archive.pdf",
+                        required_prefix=f"patient/{bundle.patient_uuid}/migrated/{job_id}/",
+                    )
+                    storage.put_bytes(settings.staging_container, arch_staging_path, arch_bytes, content_type="application/pdf")
+
+                    # Store encrypted raw XML reference in staging for side-by-side clinician validation UI
+                    raw_xml_staging_path = validate_blob_path(
+                        f"jobs/{job_id}/raw_xml/{safe_pkey}.xml.enc",
+                        required_prefix=f"jobs/{job_id}/",
+                    )
+                    enc_xml = encryptor.encrypt_str(raw_xml.decode("utf-8", errors="replace"))
+                    assert enc_xml is not None
+                    storage.put_bytes(settings.staging_container, raw_xml_staging_path, enc_xml.encode("ascii"))
+
                     with staging_c.cursor() as cur:
                         cur.execute(
                             """
                             INSERT INTO public.migration_patients (
-                                job_id, clinic_id, source_file, source_patient_key,
-                                source_content_hash, parse_status, error_code
-                            ) VALUES (%s, %s, %s, %s, %s, 'failed', 'xml_parse_error')
+                                job_id, clinic_id, source_file, source_patient_key, source_content_hash,
+                                parse_status, dedup_status, matched_enclave_patient_id,
+                                hin_blind_index, demographic_match_key, risk_score, risk_reasons,
+                                encrypted_demographics, encrypted_raw_xml_path,
+                                archive_blob_path, archive_sha256, archive_source, element_counts_json
+                            ) VALUES (
+                                %s, %s, %s, %s, %s, 'parsed', %s, %s, %s, %s, %s, %s::jsonb,
+                                %s, %s, %s, %s, %s, %s::jsonb
+                            )
                             ON CONFLICT (job_id, source_patient_key) DO UPDATE SET
-                                parse_status = 'failed', error_code = 'xml_parse_error'
+                                source_content_hash = EXCLUDED.source_content_hash,
+                                risk_score = EXCLUDED.risk_score,
+                                risk_reasons = EXCLUDED.risk_reasons,
+                                archive_blob_path = EXCLUDED.archive_blob_path,
+                                archive_sha256 = EXCLUDED.archive_sha256,
+                                element_counts_json = EXCLUDED.element_counts_json
+                            RETURNING id
                             """,
                             (
                                 str(job_id),
                                 str(clinic_id),
-                                member.filename,
-                                fallback_key,
-                                hashlib.sha256(raw_xml).hexdigest(),
+                                chart.source_file,
+                                bundle.patient_key,
+                                chart.content_hash,
+                                effective_dedup_status,
+                                str(matched_enclave_id) if matched_enclave_id else None,
+                                hin_blind,
+                                encryptor.demographic_match_key(
+                                    demo.get("family_name"), demo.get("given_name"), demo.get("birth_date"), demo.get("gender")
+                                ),
+                                bundle.risk_score,
+                                json.dumps(bundle.risk_reasons),
+                                encryptor.encrypt_json(demo),
+                                raw_xml_staging_path,
+                                arch_staging_path,
+                                arch_sha,
+                                arch_source,
+                                json.dumps(chart.accounting),
                             ),
                         )
-                    continue
+                        patient_staging_id = str(cur.fetchone()["id"])
 
-                demo = chart.demographics
-                hin_blind = encryptor.health_card_blind_index(demo.get("health_card_number"))
-                dedup = match_patient_in_enclave(
-                    enclave_c,
-                    hin=demo.get("health_card_number"),
-                    birth_date=demo.get("birth_date"),
-                    family_name=demo.get("family_name"),
-                    given_name=demo.get("given_name"),
-                    gender=demo.get("gender"),
-                    encryptor=encryptor,
-                )
-                intra = intra_index.match(
-                    hin_blind_index=hin_blind,
-                    birth_date=demo.get("birth_date"),
-                    family_name=demo.get("family_name"),
-                    given_name=demo.get("given_name"),
-                    gender=demo.get("gender"),
-                    email=demo.get("email"),
-                )
-                existing_uuid = (
-                    str(dedup.matched_enclave_patient_id)
-                    if dedup.status == "exact_match" and dedup.matched_enclave_patient_id and intra.status == "new"
-                    else None
-                )
-
-                bundle = map_patient_chart(
-                    chart,
-                    job_id=str(job_id),
-                    source_system=adapter.source_system,
-                    encryptor=encryptor,
-                    storage=storage,
-                    zip_member_index=zip_member_index,
-                    companion_loader=lambda name: zf.read(name),
-                    existing_patient_id=existing_uuid,
-                )
-                referenced_companions.update(bundle.referenced_companions)
-                seen_patient_keys.add(bundle.patient_key)
-                patient_key_to_uuid[bundle.patient_key] = bundle.patient_uuid
-
-                effective_dedup_status = dedup.status
-                matched_enclave_id = dedup.matched_enclave_patient_id
-
-                if dedup.status == "conflict":
-                    bundle.risk_score += 50
-                    bundle.risk_reasons.append("patient_dedup_conflict")
-                    bundle.warnings.append(
-                        {
-                            "category": "demographics",
-                            "code": "patient_hin_dob_conflict",
-                            "severity": "blocking",
-                            "source_path": chart.source_file,
-                            "raw_text": f"HIN+DOB matches enclave patient but name/sex conflicts ({dedup.reason}).",
-                        }
-                    )
-                elif dedup.status == "probable_match":
-                    bundle.risk_score += 20
-                    bundle.risk_reasons.append("probable_duplicate")
-                    bundle.warnings.append(
-                        {
-                            "category": "demographics",
-                            "code": "patient_probable_duplicate",
-                            "severity": "warning",
-                            "source_path": chart.source_file,
-                            "raw_text": "Probable match on Name+DOB+Sex without HIN; requires human review (not auto-merged).",
-                        }
+                    intra_index.register(
+                        patient_key=bundle.patient_key,
+                        staging_id=patient_staging_id,
+                        hin_blind_index=hin_blind,
+                        birth_date=demo.get("birth_date"),
+                        family_name=demo.get("family_name"),
+                        given_name=demo.get("given_name"),
+                        gender=demo.get("gender"),
+                        email=demo.get("email"),
                     )
 
-                if intra.status != "new":
-                    if effective_dedup_status == "new" or intra.status == "conflict":
-                        effective_dedup_status = intra.status
-                        if dedup.status == "new":
-                            matched_enclave_id = None
-                    if intra.status == "conflict":
-                        bundle.risk_score += 50
-                    elif intra.status == "exact_match":
-                        bundle.risk_score += 30
-                    else:
-                        bundle.risk_score += 20
-                    if intra.reason:
-                        bundle.risk_reasons.append(intra.reason)
-                    if intra.duplicate_email and intra.reason != "intra_job_duplicate_email":
-                        bundle.risk_reasons.append("intra_job_duplicate_email")
-                    if intra.matched_patient_key:
-                        bundle.risk_reasons.append(f"matched_staged_patient:{intra.matched_patient_key}")
-                    bundle.warnings.append(
-                        {
-                            "category": "demographics",
-                            "code": intra.reason or "intra_job_duplicate_patient",
-                            "severity": "blocking",
-                            "source_path": chart.source_file,
-                            "raw_text": (
-                                f"Intra-job duplicate ({intra.status}: {intra.reason}) matches staged patient "
-                                f"key={intra.matched_patient_key} (staging_id={intra.matched_staging_id}). "
-                                f"Requires clinician resolution before sign-off (never auto-merged)."
-                            ),
-                        }
-                    )
-
-                # Legacy PDF Chart Archive: clinic-supplied if present in zip, else generated with disclaimer
-                clinic_pdf_member = None
-                for cand in attachment_members:
-                    if Path(cand).name.lower() == f"{bundle.patient_key.lower()}_chart.pdf":
-                        clinic_pdf_member = cand
-                        break
-                if clinic_pdf_member:
-                    referenced_companions.add(clinic_pdf_member)
-                    arch_bytes = zf.read(clinic_pdf_member)
-                    arch_sha = hashlib.sha256(arch_bytes).hexdigest()
-                    arch_source = "clinic_supplied"
-                else:
-                    arch_bytes, arch_sha = generate_legacy_chart_pdf(chart, source_system=adapter.source_system)
-                    arch_source = "generated"
-
-                arch_staging_path = f"jobs/{job_id}/archives/{bundle.patient_key}/legacy_chart_archive.pdf"
-                arch_target_path = f"patient/{bundle.patient_uuid}/migrated/{job_id}/legacy_chart_archive.pdf"
-                storage.put_bytes(settings.staging_container, arch_staging_path, arch_bytes, content_type="application/pdf")
-
-                # Store encrypted raw XML reference in staging for side-by-side clinician validation UI
-                raw_xml_staging_path = f"jobs/{job_id}/raw_xml/{bundle.patient_key}.xml.enc"
-                enc_xml = encryptor.encrypt_str(raw_xml.decode("utf-8", errors="replace"))
-                assert enc_xml is not None
-                storage.put_bytes(settings.staging_container, raw_xml_staging_path, enc_xml.encode("ascii"))
-
-                with staging_c.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO public.migration_patients (
-                            job_id, clinic_id, source_file, source_patient_key, source_content_hash,
-                            parse_status, dedup_status, matched_enclave_patient_id,
-                            hin_blind_index, demographic_match_key, risk_score, risk_reasons,
-                            encrypted_demographics, encrypted_raw_xml_path,
-                            archive_blob_path, archive_sha256, archive_source, element_counts_json
-                        ) VALUES (
-                            %s, %s, %s, %s, %s, 'parsed', %s, %s, %s, %s, %s, %s::jsonb,
-                            %s, %s, %s, %s, %s, %s::jsonb
-                        )
-                        ON CONFLICT (job_id, source_patient_key) DO UPDATE SET
-                            source_content_hash = EXCLUDED.source_content_hash,
-                            risk_score = EXCLUDED.risk_score,
-                            risk_reasons = EXCLUDED.risk_reasons,
-                            archive_blob_path = EXCLUDED.archive_blob_path,
-                            archive_sha256 = EXCLUDED.archive_sha256,
-                            element_counts_json = EXCLUDED.element_counts_json
-                        RETURNING id
-                        """,
-                        (
-                            str(job_id),
-                            str(clinic_id),
-                            chart.source_file,
-                            bundle.patient_key,
-                            chart.content_hash,
-                            effective_dedup_status,
-                            str(matched_enclave_id) if matched_enclave_id else None,
-                            hin_blind,
-                            encryptor.demographic_match_key(
-                                demo.get("family_name"), demo.get("given_name"), demo.get("birth_date"), demo.get("gender")
-                            ),
-                            bundle.risk_score,
-                            json.dumps(bundle.risk_reasons),
-                            encryptor.encrypt_json(demo),
-                            raw_xml_staging_path,
-                            arch_staging_path,
-                            arch_sha,
-                            arch_source,
-                            json.dumps(chart.accounting),
-                        ),
-                    )
-                    patient_staging_id = str(cur.fetchone()["id"])
-
-                intra_index.register(
-                    patient_key=bundle.patient_key,
-                    staging_id=patient_staging_id,
-                    hin_blind_index=hin_blind,
-                    birth_date=demo.get("birth_date"),
-                    family_name=demo.get("family_name"),
-                    given_name=demo.get("given_name"),
-                    gender=demo.get("gender"),
-                    email=demo.get("email"),
-                )
-
-                # Stage Legacy PDF Chart Archive as fhir_documents row
-                bundle.records.append(
-                    StagedRecord(
-                        target_table="fhir_documents",
-                        source_system=adapter.source_system,
-                        source_record_key=f"archive:{bundle.patient_key}",
-                        source_content_hash=arch_sha,
-                        blob_staging_path=arch_staging_path,
-                        blob_target_path=arch_target_path,
-                        blob_content_type="application/pdf",
-                        blob_sha256=arch_sha,
-                        row={
-                            "patient_id": bundle.patient_uuid,
-                            "status": "current",
-                            "category": "legacy-chart-archive",
-                            "document_type": "legacy_chart_archive",
-                            "content_type": "application/pdf",
-                            "content_url": arch_target_path,
-                            "content_size": len(arch_bytes),
-                            "content_data": None,
-                            "content_title": (
-                                "Legacy Chart Archive (Clinic-Supplied)"
-                                if arch_source == "clinic_supplied"
-                                else f"Legacy Chart Archive ({GENERATED_ARCHIVE_DISCLAIMER})"
-                            ),
-                            "visible_to_patient": False,
-                            "notify_patient_on_release": False,
-                            "reviewed_at": None,
-                            "fhir_resource": {
-                                "resourceType": "DocumentReference",
-                                "archiveSource": arch_source,
-                                "disclaimer": GENERATED_ARCHIVE_DISCLAIMER if arch_source == "generated" else None,
-                                "sha256": arch_sha,
+                    # Stage Legacy PDF Chart Archive as fhir_documents row
+                    bundle.records.append(
+                        StagedRecord(
+                            target_table="fhir_documents",
+                            source_system=adapter.source_system,
+                            source_record_key=f"archive:{bundle.patient_key}",
+                            source_content_hash=arch_sha,
+                            blob_staging_path=arch_staging_path,
+                            blob_target_path=arch_target_path,
+                            blob_content_type="application/pdf",
+                            blob_sha256=arch_sha,
+                            row={
+                                "patient_id": bundle.patient_uuid,
+                                "status": "current",
+                                "category": "legacy-chart-archive",
+                                "document_type": "legacy_chart_archive",
+                                "content_type": "application/pdf",
+                                "content_url": arch_target_path,
+                                "content_size": len(arch_bytes),
+                                "content_data": None,
+                                "content_title": (
+                                    "Legacy Chart Archive (Clinic-Supplied)"
+                                    if arch_source == "clinic_supplied"
+                                    else f"Legacy Chart Archive ({GENERATED_ARCHIVE_DISCLAIMER})"
+                                ),
+                                "visible_to_patient": False,
+                                "notify_patient_on_release": False,
+                                "reviewed_at": None,
+                                "fhir_resource": {
+                                    "resourceType": "DocumentReference",
+                                    "archiveSource": arch_source,
+                                    "disclaimer": GENERATED_ARCHIVE_DISCLAIMER if arch_source == "generated" else None,
+                                    "sha256": arch_sha,
+                                },
                             },
-                        },
+                        )
                     )
+
+                    for rec in bundle.records:
+                        _insert_staged_record(
+                            staging_c,
+                            job_id=job_id,
+                            clinic_id=clinic_id,
+                            patient_staging_id=patient_staging_id,
+                            rec=rec,
+                            encryptor=encryptor,
+                        )
+                    for w in bundle.warnings:
+                        _insert_warning(
+                            staging_c,
+                            job_id=job_id,
+                            clinic_id=clinic_id,
+                            patient_staging_id=patient_staging_id,
+                            warning=w,
+                            encryptor=encryptor,
+                        )
+
+                orphaned_attachments = sorted(
+                    a for a in (attachment_members - referenced_companions)
+                    if not a.startswith("__MACOSX/") and Path(a).name.lower() not in {".ds_store", "thumbs.db"}
                 )
-
-                for rec in bundle.records:
-                    _insert_staged_record(
-                        staging_c,
-                        job_id=job_id,
-                        clinic_id=clinic_id,
-                        patient_staging_id=patient_staging_id,
-                        rec=rec,
-                        encryptor=encryptor,
-                    )
-                for w in bundle.warnings:
-                    _insert_warning(
-                        staging_c,
-                        job_id=job_id,
-                        clinic_id=clinic_id,
-                        patient_staging_id=patient_staging_id,
-                        warning=w,
-                        encryptor=encryptor,
-                    )
-
-            orphaned_attachments = sorted(attachment_members - referenced_companions)
-            for orph in orphaned_attachments:
-                _insert_warning(
-                    staging_c,
-                    job_id=job_id,
-                    clinic_id=clinic_id,
-                    patient_staging_id=None,
-                    warning={
-                        "category": "attachments",
-                        "code": "orphaned_attachment",
-                        "severity": "warning",
-                        "source_path": orph,
-                        "raw_text": f"Attachment in archive not referenced by any patient XML: {orph}",
-                    },
-                    encryptor=encryptor,
-                )
-
-            # Milestone 2 Delta Mode: flag records present in enclave but missing from delta export (never auto-delete!)
-            if job["mode"] == "delta":
-                with enclave_c.cursor() as ecur:
-                    ecur.execute(
-                        """
-                        SELECT source_record_key FROM public.fhir_patients
-                        WHERE source_system = %s AND source_record_key IS NOT NULL
-                        """,
-                        (adapter.source_system,),
-                    )
-                    enclave_pat_keys = {r["source_record_key"] for r in ecur.fetchall()}
-                current_pat_keys = {f"patient:{k}" for k in seen_patient_keys}
-                for missing_key in sorted(enclave_pat_keys - current_pat_keys):
+                for orph in orphaned_attachments:
+                    orph_bytes = zf.read(orph)
+                    if Path(orph).name.lower() != "exportevent.log":
+                        orph_val = validate_attachment_bytes(orph_bytes, filename=orph)
+                        if orph_val.quarantine:
+                            osha = hashlib.sha256(orph_bytes).hexdigest()
+                            q_name = sanitize_blob_filename(orph)
+                            q_path = validate_blob_path(
+                                f"jobs/{job_id}/quarantine/orphaned/{osha[:12]}_{q_name}",
+                                required_prefix=f"jobs/{job_id}/",
+                            )
+                            storage.put_bytes(
+                                settings.staging_container,
+                                q_path,
+                                orph_bytes,
+                                content_type="application/octet-stream",
+                            )
+                            _insert_warning(
+                                staging_c,
+                                job_id=job_id,
+                                clinic_id=clinic_id,
+                                patient_staging_id=None,
+                                warning={
+                                    "category": "attachments",
+                                    "code": orph_val.reason_code or "disallowed_orphaned_attachment",
+                                    "severity": "warning",
+                                    "source_path": orph,
+                                    "raw_text": (
+                                        f"Orphaned unreferenced file quarantined: {orph_val.message} "
+                                        f"(sha256={osha}, quarantine_path={q_path})"
+                                    ),
+                                },
+                                encryptor=encryptor,
+                            )
+                            continue
                     _insert_warning(
                         staging_c,
                         job_id=job_id,
                         clinic_id=clinic_id,
                         patient_staging_id=None,
                         warning={
-                            "category": "delta_reconciliation",
-                            "code": "record_missing_in_delta_export",
+                            "category": "attachments",
+                            "code": "orphaned_attachment",
                             "severity": "warning",
-                            "source_path": missing_key,
-                            "raw_text": f"Previously imported patient key missing from delta export (flagged, not deleted): {missing_key}",
+                            "source_path": orph,
+                            "raw_text": f"Attachment in archive not referenced by any patient XML: {orph}",
                         },
                         encryptor=encryptor,
                     )
+
+                # Milestone 2 Delta Mode: flag records present in enclave but missing from delta export (never auto-delete!)
+                if job["mode"] == "delta":
+                    with enclave_c.cursor() as ecur:
+                        ecur.execute(
+                            """
+                            SELECT source_record_key FROM public.fhir_patients
+                            WHERE source_system = %s AND source_record_key IS NOT NULL
+                            """,
+                            (adapter.source_system,),
+                        )
+                        enclave_pat_keys = {r["source_record_key"] for r in ecur.fetchall()}
+                    current_pat_keys = {f"patient:{k}" for k in seen_patient_keys}
+                    for missing_key in sorted(enclave_pat_keys - current_pat_keys):
+                        _insert_warning(
+                            staging_c,
+                            job_id=job_id,
+                            clinic_id=clinic_id,
+                            patient_staging_id=None,
+                            warning={
+                                "category": "delta_reconciliation",
+                                "code": "record_missing_in_delta_export",
+                                "severity": "warning",
+                                "source_path": missing_key,
+                                "raw_text": f"Previously imported patient key missing from delta export (flagged, not deleted): {missing_key}",
+                            },
+                            encryptor=encryptor,
+                        )
+
+        finally:
+            tmp_zip_path.unlink(missing_ok=True)
 
         transition_job(staging_c, job_id=job_id, to_status="parsed", actor_id=actor_id, actor_role=actor_role)
         transition_job(staging_c, job_id=job_id, to_status="mapped", actor_id=actor_id, actor_role=actor_role)

@@ -6,6 +6,7 @@ import os
 import pytest
 
 from app.config import reset_settings_cache
+from app.core.auth import reset_login_rate_limiter
 from app.db.session import close_pools, enclave_conn, staging_conn
 
 
@@ -28,13 +29,17 @@ def configure_local_env():
 
 @pytest.fixture()
 def clean_databases():
-    """Reset both local Docker staging and enclave tables between integration tests."""
+    """Reset both local Docker staging and enclave tables between integration tests.
+
+    NOTE: public.audit_logs is intentionally NOT truncated because BEFORE TRUNCATE triggers
+    enforce append-only immutability on audit_logs even for superusers/table owners.
+    """
+    reset_login_rate_limiter()
     with staging_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 TRUNCATE TABLE
-                    public.audit_logs,
                     public.migration_destruction_records,
                     public.migration_ai_suggestions,
                     public.migration_prior_versions,
@@ -46,6 +51,7 @@ def clean_databases():
                     public.migration_files,
                     public.migration_batches,
                     public.migration_jobs,
+                    public.migration_sessions,
                     public.migration_users,
                     public.migration_clinics
                 RESTART IDENTITY CASCADE
@@ -57,8 +63,8 @@ def clean_databases():
             cur.execute(
                 """
                 TRUNCATE TABLE
+                    public.enclave_clinic_binding,
                     public.migration_warnings,
-                    public.audit_logs,
                     public.cdm_flowsheet_entries,
                     public.fhir_coverage,
                     public.fhir_locations,
@@ -81,3 +87,4 @@ def clean_databases():
             )
         conn.commit()
     yield
+    reset_login_rate_limiter()

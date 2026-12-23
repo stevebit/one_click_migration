@@ -16,6 +16,7 @@ from app.core.jobs import (
     JobAlreadyProcessingError,
     create_job,
     get_job,
+    queue_dry_run,
     release_job_lock,
     try_acquire_job_lock,
 )
@@ -130,6 +131,7 @@ def test_bug_1_intra_job_duplicates_block_signoff_preflight_and_resolve_cleanly(
         # Test preflight duplicate email protection: manually clear blocking warnings WITHOUT deduplicating emails
         with sconn.cursor() as cur:
             cur.execute("UPDATE public.migration_warnings SET resolved = true WHERE job_id = %s", (str(job["id"]),))
+            cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job["id"]),))
         record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=[])
         sconn.commit()
 
@@ -193,6 +195,8 @@ def test_bug_1_mid_cutover_unique_violation_fails_safely_without_stuck_job(clean
         )
         sconn.commit()
         recon = run_dry_run_pipeline(sconn, econn, job_id=job["id"], actor_id=clinician.id, actor_role=clinician.role)
+        with sconn.cursor() as cur:
+            cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job["id"]),))
         record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=recon["scope_gaps"])
         sconn.commit()
 
@@ -248,6 +252,13 @@ def test_bug_10_worker_and_direct_dry_run_never_deadlock(clean_databases):
         sconn.commit()
         job_id = job["id"]
 
+    # Worker MUST NOT claim an 'uploaded' job before explicit queue_dry_run
+    assert process_next_queued_job() is False
+
+    with staging_conn() as sconn:
+        queue_dry_run(sconn, job_id=job_id, actor_id=clinician.id, actor_role=clinician.role)
+        sconn.commit()
+
     def _run_direct():
         with staging_conn() as sc, enclave_conn() as ec:
             return run_dry_run_pipeline(sc, ec, job_id=job_id, actor_id=clinician.id, actor_role=clinician.role)
@@ -299,6 +310,13 @@ def test_bug_10_api_dry_run_returns_409_when_job_claimed(clean_databases):
         )
         sconn.commit()
         job_id = job["id"]
+
+    # Worker MUST NOT claim an 'uploaded' job before explicit queue_dry_run
+    assert process_next_queued_job() is False
+
+    with staging_conn() as sconn:
+        queue_dry_run(sconn, job_id=job_id, actor_id=clinician.id, actor_role=clinician.role)
+        sconn.commit()
 
         # Hold advisory lock on this connection to simulate worker actively processing the job
         assert try_acquire_job_lock(sconn, job_id) is True

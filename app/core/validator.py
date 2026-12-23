@@ -132,6 +132,7 @@ def build_reconciliation_report(
 
     parsed_count = sum(r["cnt"] for r in pat_rows if r["parse_status"] == "parsed")
     failed_count = sum(r["cnt"] for r in pat_rows if r["parse_status"] == "failed")
+    accepted_failed_count = sum(r["cnt"] for r in pat_rows if r["parse_status"] == "accepted_failed")
     exact_matches = sum(r["cnt"] for r in pat_rows if r["dedup_status"] == "exact_match")
     probable_matches = sum(r["cnt"] for r in pat_rows if r["dedup_status"] == "probable_match")
     conflicts = sum(r["cnt"] for r in pat_rows if r["dedup_status"] == "conflict")
@@ -146,8 +147,10 @@ def build_reconciliation_report(
     readme_total = manifest.get("readme_total_patients")
     patient_list_total = manifest.get("patient_list_total_patients")
     count_discrepancies: list[str] = []
-    if readme_total is not None and readme_total != (parsed_count + failed_count):
-        count_discrepancies.append(f"readme_mismatch:{readme_total}_vs_{parsed_count + failed_count}")
+    if readme_total is not None and readme_total != (parsed_count + failed_count + accepted_failed_count):
+        count_discrepancies.append(
+            f"readme_mismatch:{readme_total}_vs_{parsed_count + failed_count + accepted_failed_count}"
+        )
     if patient_list_total is not None and patient_list_total != parsed_count:
         count_discrepancies.append(f"patient_list_mismatch:{patient_list_total}_vs_{parsed_count}")
 
@@ -159,6 +162,7 @@ def build_reconciliation_report(
         "mapper_version": MAPPER_VERSION,
         "parsed_patients": parsed_count,
         "failed_patients": failed_count,
+        "accepted_failed_patients": accepted_failed_count,
         "exact_duplicate_patients": exact_matches,
         "probable_duplicate_patients": probable_matches,
         "conflicting_patients": conflicts,
@@ -208,7 +212,7 @@ def resolve_duplicate_patient(
     if job["status"] not in {"awaiting_signoff", "failed"}:
         raise ValueError(f"invalid_job_status_for_duplicate_resolution:{job['status']}")
 
-    encryptor = encryptor or FieldEncryptor()
+    encryptor = encryptor or FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
     email_cleared = False
     skipped_records = 0
 
@@ -303,10 +307,22 @@ def resolve_duplicate_patient(
         warnings_resolved = cur.rowcount
 
     new_hash = compute_staged_data_hash(conn, job_id)
+    recon = dict(job.get("reconciliation_json") or {})
     with conn.cursor() as cur:
         cur.execute(
-            "UPDATE public.migration_jobs SET staged_data_hash = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-            (new_hash, str(job_id)),
+            "SELECT count(*) AS cnt FROM public.migration_warnings WHERE job_id = %s AND severity = 'blocking' AND resolved = false",
+            (str(job_id),),
+        )
+        blocking_left = cur.fetchone()["cnt"]
+        recon["blocking_unresolved_warnings"] = blocking_left
+        recon["staged_data_hash"] = new_hash
+        cur.execute(
+            """
+            UPDATE public.migration_jobs
+            SET staged_data_hash = %s, reconciliation_json = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (new_hash, json.dumps(recon), str(job_id)),
         )
 
     write_staging_audit(
@@ -336,6 +352,149 @@ def resolve_duplicate_patient(
     }
 
 
+def mark_sample_chart_reviewed(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    patient_staging_id: UUID | str,
+    user: AuthenticatedUser,
+) -> bool:
+    """Mark migration_patients.sample_reviewed = true when a clinician views the patient chart."""
+    if user.role != "clinic_clinician":
+        return False
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE public.migration_patients
+            SET sample_reviewed = true
+            WHERE id = %s AND job_id = %s
+            RETURNING id
+            """,
+            (str(patient_staging_id), str(job_id)),
+        )
+        return cur.fetchone() is not None
+
+
+def accept_failed_patient(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    patient_staging_id: UUID | str,
+    reason: str,
+    user: AuthenticatedUser,
+    reason_code: str = "clinician_accepted_failed_patient",
+    encryptor: FieldEncryptor | None = None,
+) -> dict[str, Any]:
+    """Clinician resolution transitioning a failed patient (parse_status='failed') to 'accepted_failed'.
+
+    Preserves the clinician's reason encrypted in migration_warnings (zero-drop) and writes a
+    strictly PHI-free audit entry, unblocking cutover sign-off and preflight.
+    """
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValueError("acceptance_reason_required")
+    safe_reason_code = (reason_code or "clinician_accepted_failed_patient").strip()[:64]
+
+    job = get_job(conn, job_id)
+    if not job:
+        raise ValueError("job_not_found")
+    enforce_clinician_signoff_authority(user, job["clinic_id"])
+    if job["status"] not in {"awaiting_signoff", "failed"}:
+        raise ValueError(f"invalid_job_status_for_accept_failed:{job['status']}")
+
+    encryptor = encryptor or FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM public.migration_patients WHERE id = %s AND job_id = %s FOR UPDATE",
+            (str(patient_staging_id), str(job_id)),
+        )
+        pat = cur.fetchone()
+        if not pat:
+            raise ValueError("patient_not_found")
+        if pat["parse_status"] != "failed":
+            raise ValueError(f"patient_not_failed:{pat['parse_status']}")
+
+        cur.execute(
+            """
+            UPDATE public.migration_patients
+            SET parse_status = 'accepted_failed'
+            WHERE id = %s AND job_id = %s
+            """,
+            (str(patient_staging_id), str(job_id)),
+        )
+        enc_reason = encryptor.encrypt_str(
+            f"Clinician accepted failed patient '{pat['source_patient_key']}' (error={pat['error_code']}): {clean_reason}"
+        )
+        cur.execute(
+            """
+            INSERT INTO public.migration_warnings (
+                job_id, clinic_id, patient_staging_id, clinical_category,
+                warning_code, severity, source_path, encrypted_raw_text, resolved, resolved_by
+            ) VALUES (%s, %s, %s, 'parsing', 'failed_patient_accepted', 'info', %s, %s, true, %s)
+            """,
+            (
+                str(job_id),
+                str(job["clinic_id"]),
+                str(patient_staging_id),
+                pat["source_file"],
+                enc_reason,
+                str(user.id),
+            ),
+        )
+        cur.execute(
+            "SELECT count(*) AS cnt FROM public.migration_patients WHERE job_id = %s AND parse_status = 'failed'",
+            (str(job_id),),
+        )
+        remaining_failed = cur.fetchone()["cnt"]
+        cur.execute(
+            "SELECT count(*) AS cnt FROM public.migration_patients WHERE job_id = %s AND parse_status = 'accepted_failed'",
+            (str(job_id),),
+        )
+        accepted_failed_count = cur.fetchone()["cnt"]
+
+    new_hash = compute_staged_data_hash(conn, job_id)
+    recon = dict(job.get("reconciliation_json") or {})
+    recon["failed_patients"] = remaining_failed
+    recon["accepted_failed_patients"] = accepted_failed_count
+    recon["staged_data_hash"] = new_hash
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE public.migration_jobs
+            SET staged_data_hash = %s, reconciliation_json = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (new_hash, json.dumps(recon), str(job_id)),
+        )
+
+    write_staging_audit(
+        conn,
+        clinic_id=job["clinic_id"],
+        job_id=job_id,
+        event_type="failed_patient_accepted",
+        action="accept_failed_patient",
+        resource_type="migration_patient",
+        resource_id=str(patient_staging_id),
+        actor_id=user.id,
+        actor_role=user.role,
+        details={
+            "previous_parse_status": "failed",
+            "new_parse_status": "accepted_failed",
+            "reason_code": safe_reason_code,
+            "error_code": pat["error_code"],
+            "accepted_failed_count": accepted_failed_count,
+        },
+    )
+    return {
+        "patient_staging_id": str(patient_staging_id),
+        "parse_status": "accepted_failed",
+        "remaining_failed_patients": remaining_failed,
+        "accepted_failed_patients": accepted_failed_count,
+        "staged_data_hash": new_hash,
+    }
+
+
 def record_cutover_signoff(
     conn: psycopg.Connection,
     *,
@@ -346,7 +505,9 @@ def record_cutover_signoff(
 ) -> dict[str, Any]:
     """Sign-off 1 (Cutover Authorization): moves awaiting_signoff -> approved.
 
-    Strictly requires clinic_clinician role for THAT clinic (Northstar staff cannot sign).
+    Strictly requires clinic_clinician role for THAT clinic (Northstar staff cannot sign),
+    zero unresolved blocking warnings, zero unaccepted failed patients, and all selected
+    (non-skipped) sample charts reviewed by a clinician.
     """
     job = get_job(conn, job_id)
     if not job:
@@ -355,7 +516,7 @@ def record_cutover_signoff(
     if job["status"] != "awaiting_signoff":
         raise ValueError(f"job_not_awaiting_signoff:{job['status']}")
 
-    # Block sign-off if unresolved blocking warnings or unaccepted failed patients remain
+    # Block sign-off if unresolved blocking warnings, unaccepted failed patients, or unreviewed samples remain
     with conn.cursor() as cur:
         cur.execute(
             "SELECT count(*) AS cnt FROM public.migration_warnings WHERE job_id = %s AND severity = 'blocking' AND resolved = false",
@@ -369,6 +530,29 @@ def record_cutover_signoff(
         )
         if cur.fetchone()["cnt"] > 0:
             raise ValueError("unresolved_failed_patients")
+        cur.execute(
+            """
+            SELECT count(*) AS cnt
+            FROM public.migration_patients p
+            WHERE p.job_id = %s
+              AND p.sample_selected = true
+              AND p.sample_reviewed = false
+              AND p.parse_status = 'parsed'
+              AND NOT (
+                  EXISTS (
+                      SELECT 1 FROM public.migration_records r
+                      WHERE r.job_id = p.job_id AND r.patient_staging_id = p.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM public.migration_records r
+                      WHERE r.job_id = p.job_id AND r.patient_staging_id = p.id AND r.cutover_status != 'skipped'
+                  )
+              )
+            """,
+            (str(job_id),),
+        )
+        if cur.fetchone()["cnt"] > 0:
+            raise ValueError("unreviewed_sample_charts")
 
     current_hash = compute_staged_data_hash(conn, job_id)
     sample_ids = (job.get("reconciliation_json") or {}).get("sample_patient_ids", [])

@@ -11,11 +11,48 @@ import psycopg
 from app.config import get_settings
 from app.core.audit import write_enclave_audit, write_staging_audit
 from app.core.jobs import get_job, transition_job
-from app.core.upload import StorageBackend, get_storage
+from app.core.upload import (
+    SecurityScanError,
+    StorageBackend,
+    cleanup_job_scratch,
+    get_enclave_storage,
+    get_storage,
+    validate_blob_path,
+)
+from app.db.session import get_clinic_enclave_meta
 
 
 class WipeBlockedError(ValueError):
     """Raised when staging wipe preconditions are not met."""
+
+
+def count_quarantined_dicom_files(
+    staging_c: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    storage: StorageBackend | None = None,
+) -> int:
+    """Count quarantined DICOM (.dcm/.dicom) files for a job via staging blobs and warning records."""
+    settings = get_settings()
+    staging_storage = storage or get_storage()
+    quarantine_prefix = f"jobs/{job_id}/quarantine/"
+    dcm_blobs = [
+        b
+        for b in staging_storage.list_prefix(settings.staging_container, quarantine_prefix)
+        if b.lower().endswith((".dcm", ".dicom"))
+    ]
+    with staging_c.cursor() as scur:
+        scur.execute(
+            """
+            SELECT count(*) AS cnt
+            FROM public.migration_warnings
+            WHERE job_id = %s
+              AND warning_code = 'unsupported_attachment_format_dicom'
+            """,
+            (str(job_id),),
+        )
+        dicom_warnings = int(scur.fetchone()["cnt"])
+    return max(len(dcm_blobs), dicom_warnings)
 
 
 def execute_staging_wipe(
@@ -26,11 +63,19 @@ def execute_staging_wipe(
     actor_id: UUID | str | None = None,
     actor_role: str | None = None,
     storage: StorageBackend | None = None,
+    enclave_storage: StorageBackend | None = None,
     confirm_key_purged: bool = False,
+    confirm_dicom_disposition: bool = False,
 ) -> dict[str, Any]:
-    """Wipe staging PHI only after Final Acceptance AND enclave verification of warnings, archives, and attachments."""
+    """Wipe staging PHI only after Final Acceptance, DICOM disposition gate, and enclave verification.
+
+    Excludes records/patients skipped during duplicate resolution (cutover_status = 'skipped') from
+    enclave completeness checks so jobs with skipped duplicates wipe cleanly.
+    When confirm_key_purged is False (default), records status='deletion_requested' with
+    key_purged=False and confirmed_at=NULL until Phase 2 confirmation (confirm_staging_destruction).
+    """
     settings = get_settings()
-    storage = storage or get_storage()
+    staging_storage = storage or get_storage()
 
     job = get_job(staging_c, job_id)
     if not job:
@@ -38,52 +83,211 @@ def execute_staging_wipe(
     if job["status"] != "accepted":
         raise WipeBlockedError(f"wipe_requires_final_acceptance:{job['status']}")
 
-    # 1. Verify warnings, archives, and attachments exist in the enclave BEFORE deleting staging
+    # 0. Gate Stage 6 wipe on explicit clinic DICOM disposition confirmation when quarantined .dcm files exist
+    quarantined_dicom_count = count_quarantined_dicom_files(
+        staging_c, job_id=job_id, storage=staging_storage
+    )
+    if quarantined_dicom_count > 0 and not confirm_dicom_disposition:
+        raise WipeBlockedError(f"dicom_disposition_confirmation_required:{quarantined_dicom_count}")
+
+    clinic_meta = get_clinic_enclave_meta(staging_c, job["clinic_id"])
+    resolved_enclave_storage, enclave_container = get_enclave_storage(
+        clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]
+    )
+    target_storage = enclave_storage or (storage if storage is not None else resolved_enclave_storage)
+
+    # 1. Verify warnings, non-skipped archives, and non-skipped attachments exist in the enclave BEFORE deleting staging
     with staging_c.cursor() as scur:
         scur.execute("SELECT count(*) AS cnt FROM public.migration_warnings WHERE job_id = %s", (str(job_id),))
         staged_warnings = scur.fetchone()["cnt"]
         scur.execute(
-            "SELECT count(*) AS cnt FROM public.migration_patients WHERE job_id = %s AND archive_blob_path IS NOT NULL",
-            (str(job_id),),
+            "SELECT id FROM public.migration_jobs WHERE clinic_id = %s",
+            (str(job["clinic_id"]),),
         )
-        staged_archives = scur.fetchone()["cnt"]
+        clinic_job_ids = [str(r["id"]) for r in scur.fetchall()]
         scur.execute(
-            "SELECT blob_target_path FROM public.migration_records WHERE job_id = %s AND blob_target_path IS NOT NULL",
+            """
+            SELECT p.id AS patient_staging_id, pr.enclave_row_id AS patient_enclave_id
+            FROM public.migration_patients p
+            LEFT JOIN public.migration_records pr
+              ON pr.job_id = p.job_id
+             AND pr.patient_staging_id = p.id
+             AND pr.target_table = 'fhir_patients'
+             AND pr.enclave_row_id IS NOT NULL
+            WHERE p.job_id = %s
+              AND p.archive_blob_path IS NOT NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM public.migration_records r
+                  WHERE r.job_id = p.job_id
+                    AND r.patient_staging_id = p.id
+                    AND r.cutover_status != 'skipped'
+              )
+            """,
             (str(job_id),),
         )
-        target_blobs = [r["blob_target_path"] for r in scur.fetchall()]
+        staged_archive_rows = scur.fetchall()
+        staged_archives = len(staged_archive_rows)
+        staged_archive_patient_ids = [
+            str(r["patient_enclave_id"]) for r in staged_archive_rows if r["patient_enclave_id"]
+        ]
+        scur.execute(
+            """
+            SELECT target_table, enclave_row_id, blob_target_path
+            FROM public.migration_records
+            WHERE job_id = %s
+              AND blob_target_path IS NOT NULL
+              AND cutover_status != 'skipped'
+            """,
+            (str(job_id),),
+        )
+        blob_records = scur.fetchall()
+        scur.execute(
+            """
+            SELECT enclave_row_id
+            FROM public.migration_records
+            WHERE job_id = %s
+              AND target_table = 'fhir_diagnostic_reports'
+              AND cutover_status != 'skipped'
+              AND enclave_row_id IS NOT NULL
+            """,
+            (str(job_id),),
+        )
+        all_dr_ids = list({str(r["enclave_row_id"]) for r in scur.fetchall()})
+
+        scur.execute(
+            """
+            SELECT storage_path AS path FROM public.migration_files WHERE job_id = %s AND storage_path IS NOT NULL
+            UNION ALL
+            SELECT archive_blob_path AS path FROM public.migration_patients WHERE job_id = %s AND archive_blob_path IS NOT NULL
+            UNION ALL
+            SELECT encrypted_raw_xml_path AS path FROM public.migration_patients WHERE job_id = %s AND encrypted_raw_xml_path IS NOT NULL
+            UNION ALL
+            SELECT blob_staging_path AS path FROM public.migration_records WHERE job_id = %s AND blob_staging_path IS NOT NULL
+            """,
+            (str(job_id), str(job_id), str(job_id), str(job_id)),
+        )
+        recorded_staging_paths = [r["path"] for r in scur.fetchall() if r["path"]]
+
+    job_staging_prefix = f"jobs/{job_id}/"
+    for spath in recorded_staging_paths:
+        try:
+            validate_blob_path(spath, required_prefix=job_staging_prefix)
+        except SecurityScanError as exc:
+            raise WipeBlockedError("staging_blob_path_outside_job_scope") from exc
 
     with enclave_c.cursor() as ecur:
         ecur.execute("SELECT count(*) AS cnt FROM public.migration_warnings WHERE migration_job_id = %s", (str(job_id),))
         enclave_warnings = ecur.fetchone()["cnt"]
-        ecur.execute(
-            """
-            SELECT count(*) AS cnt FROM public.fhir_documents
-            WHERE migration_job_id = %s AND document_type = 'legacy_chart_archive'
-            """,
-            (str(job_id),),
+        if staged_archive_patient_ids and clinic_job_ids:
+            # Verify archives exist across initial + delta jobs for this clinic's staged patient set
+            ecur.execute(
+                """
+                SELECT count(DISTINCT patient_id) AS cnt
+                FROM public.fhir_documents
+                WHERE document_type = 'legacy_chart_archive'
+                  AND migration_job_id = ANY(%s::uuid[])
+                  AND patient_id = ANY(%s::uuid[])
+                """,
+                (clinic_job_ids, staged_archive_patient_ids),
+            )
+            enclave_archives = ecur.fetchone()["cnt"]
+        else:
+            enclave_archives = 0
+
+        # Resolve live enclave blob URLs so unchanged delta rows reusing initial job blobs verify cleanly
+        live_doc_urls: dict[str, str] = {}
+        live_dr_urls: dict[str, str] = {}
+        doc_ids = [
+            str(r["enclave_row_id"])
+            for r in blob_records
+            if r["target_table"] == "fhir_documents" and r["enclave_row_id"]
+        ]
+        if doc_ids:
+            ecur.execute(
+                "SELECT id, content_url FROM public.fhir_documents WHERE id = ANY(%s::uuid[])",
+                (doc_ids,),
+            )
+            live_doc_urls = {str(row["id"]): row["content_url"] for row in ecur.fetchall() if row["content_url"]}
+
+        # Verify EVERY diagnostic report presented_form_url linked to this job (even if blob_target_path was NULL)
+        dr_id_set = list(
+            set(all_dr_ids)
+            | {
+                str(r["enclave_row_id"])
+                for r in blob_records
+                if r["target_table"] == "fhir_diagnostic_reports" and r["enclave_row_id"]
+            }
         )
-        enclave_archives = ecur.fetchone()["cnt"]
+        if dr_id_set:
+            ecur.execute(
+                """
+                SELECT id, presented_form_url
+                FROM public.fhir_diagnostic_reports
+                WHERE presented_form_url IS NOT NULL
+                  AND (id = ANY(%s::uuid[]) OR migration_job_id = %s)
+                """,
+                (dr_id_set, str(job_id)),
+            )
+        else:
+            ecur.execute(
+                """
+                SELECT id, presented_form_url
+                FROM public.fhir_diagnostic_reports
+                WHERE presented_form_url IS NOT NULL
+                  AND migration_job_id = %s
+                """,
+                (str(job_id),),
+            )
+        live_dr_urls = {
+            str(row["id"]): row["presented_form_url"] for row in ecur.fetchall() if row["presented_form_url"]
+        }
+
+    target_blobs: list[str] = []
+    seen_target_blobs: set[str] = set()
+    for r in blob_records:
+        eid = str(r["enclave_row_id"]) if r["enclave_row_id"] else None
+        live_path = None
+        if eid and r["target_table"] == "fhir_documents":
+            live_path = live_doc_urls.get(eid)
+        elif eid and r["target_table"] == "fhir_diagnostic_reports":
+            live_path = live_dr_urls.get(eid)
+        resolved_path = live_path or r["blob_target_path"]
+        if resolved_path and resolved_path not in seen_target_blobs:
+            seen_target_blobs.add(resolved_path)
+            target_blobs.append(resolved_path)
+    for dr_url in live_dr_urls.values():
+        if dr_url and dr_url not in seen_target_blobs:
+            seen_target_blobs.add(dr_url)
+            target_blobs.append(dr_url)
 
     if enclave_warnings < staged_warnings:
         raise WipeBlockedError(f"enclave_warnings_incomplete:{enclave_warnings}_vs_{staged_warnings}")
     if enclave_archives < staged_archives:
         raise WipeBlockedError(f"enclave_archives_incomplete:{enclave_archives}_vs_{staged_archives}")
-    missing_blobs = [p for p in target_blobs if not storage.exists(settings.enclave_container, p)]
+    for p in target_blobs:
+        try:
+            validate_blob_path(p)
+        except SecurityScanError as exc:
+            raise WipeBlockedError("invalid_enclave_blob_path") from exc
+    missing_blobs = [p for p in target_blobs if not target_storage.exists(enclave_container, p)]
     if missing_blobs:
         raise WipeBlockedError(f"enclave_attachments_missing:{len(missing_blobs)}")
 
-    # 2. Delete all staging blobs for this job (originals, extracted, attachments, derivatives, archives)
+    # 2. Delete all staging blobs for this job (originals, extracted, attachments, quarantine, derivatives, archives)
     prefix = f"jobs/{job_id}/"
-    staging_blobs = storage.list_prefix(settings.staging_container, prefix)
+    staging_blobs = staging_storage.list_prefix(settings.staging_container, prefix)
     blobs_deleted = 0
     for bpath in staging_blobs:
-        if storage.delete_blob(settings.staging_container, bpath):
+        if staging_storage.delete_blob(settings.staging_container, bpath):
             blobs_deleted += 1
 
-    remaining_blobs = storage.list_prefix(settings.staging_container, prefix)
+    remaining_blobs = staging_storage.list_prefix(settings.staging_container, prefix)
     if remaining_blobs:
         raise WipeBlockedError(f"staging_blobs_remaining:{len(remaining_blobs)}")
+
+    # Remove any leftover ephemeral disk scratch files for this job
+    cleanup_job_scratch(job_id)
 
     # 3. Delete all staging PHI rows while preserving audit_logs, signoffs, and destruction records
     rows_deleted = 0
@@ -106,6 +310,11 @@ def execute_staging_wipe(
             "archives_verified": enclave_archives,
             "attachments_verified": len(target_blobs),
             "remaining_staging_blobs": 0,
+            "destruction_confirmed": bool(confirm_key_purged),
+            "key_purged": bool(confirm_key_purged),
+            "backup_retention_expired": bool(confirm_key_purged),
+            "quarantined_dicom_count": quarantined_dicom_count,
+            "dicom_disposition_confirmed": bool(confirm_dicom_disposition) if quarantined_dicom_count > 0 else None,
         }
         scur.execute(
             """
@@ -136,9 +345,12 @@ def execute_staging_wipe(
     transition_job(staging_c, job_id=job_id, to_status="wiped", actor_id=actor_id, actor_role=actor_role)
     audit_details = {
         "destruction_status": destruction_status,
+        "destruction_confirmed": bool(confirm_key_purged),
         "blobs_deleted": blobs_deleted,
         "rows_deleted": rows_deleted,
         "key_purged": confirm_key_purged,
+        "quarantined_dicom_count": quarantined_dicom_count,
+        "dicom_disposition_confirmed": bool(confirm_dicom_disposition) if quarantined_dicom_count > 0 else None,
         "warnings_verified": enclave_warnings,
         "archives_verified": enclave_archives,
         "attachments_verified": len(target_blobs),
@@ -166,5 +378,95 @@ def execute_staging_wipe(
         details=audit_details,
     )
     enclave_c.commit()
+    staging_c.commit()
+    return dest_rec
+
+
+def confirm_staging_destruction(
+    staging_c: psycopg.Connection,
+    enclave_c: psycopg.Connection | None = None,
+    *,
+    job_id: UUID | str,
+    actor_id: UUID | str | None = None,
+    actor_role: str | None = None,
+    confirm_key_purged: bool = False,
+    confirm_backup_retention_expired: bool = False,
+) -> dict[str, Any]:
+    """Phase 2 destruction confirmation: mark destruction_confirmed only after explicit key-purge & backup-expiry confirmation."""
+    job = get_job(staging_c, job_id)
+    if not job:
+        raise WipeBlockedError("job_not_found")
+    if job["status"] != "wiped":
+        raise WipeBlockedError(f"confirm_destruction_requires_wiped_job:{job['status']}")
+    if not (confirm_key_purged and confirm_backup_retention_expired):
+        raise WipeBlockedError("explicit_key_purge_and_backup_expiry_confirmation_required")
+
+    with staging_c.cursor() as scur:
+        scur.execute(
+            """
+            SELECT *
+            FROM public.migration_destruction_records
+            WHERE job_id = %s
+            ORDER BY requested_at DESC
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (str(job_id),),
+        )
+        existing = scur.fetchone()
+        if not existing:
+            raise WipeBlockedError("destruction_record_not_found")
+
+        verification = dict(existing.get("verification_json") or {})
+        verification["destruction_confirmed"] = True
+        verification["key_purged"] = True
+        verification["backup_retention_expired"] = True
+        if actor_id:
+            verification["confirmed_by"] = str(actor_id)
+
+        scur.execute(
+            """
+            UPDATE public.migration_destruction_records
+            SET status = 'destruction_confirmed',
+                key_purged = true,
+                confirmed_at = COALESCE(confirmed_at, CURRENT_TIMESTAMP),
+                verification_json = %s::jsonb
+            WHERE id = %s
+            RETURNING *
+            """,
+            (json.dumps(verification), str(existing["id"])),
+        )
+        dest_rec = dict(scur.fetchone())
+
+    audit_details = {
+        "destruction_status": "destruction_confirmed",
+        "destruction_confirmed": True,
+        "key_purged": True,
+        "backup_retention_expired": True,
+    }
+    write_staging_audit(
+        staging_c,
+        clinic_id=job["clinic_id"],
+        job_id=job_id,
+        event_type="staging_destruction_confirmed",
+        action="confirm_destruction",
+        resource_type="migration_destruction_record",
+        resource_id=str(dest_rec["id"]),
+        actor_id=actor_id,
+        actor_role=actor_role,
+        details=audit_details,
+    )
+    if enclave_c is not None:
+        write_enclave_audit(
+            enclave_c,
+            event_type="staging_destruction_confirmed",
+            action="confirm_destruction",
+            resource_type="migration_job",
+            resource_id=str(job_id),
+            actor_id=actor_id,
+            actor_role=actor_role,
+            details=audit_details,
+        )
+        enclave_c.commit()
     staging_c.commit()
     return dest_rec

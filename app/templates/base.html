@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="csrf-token" content="{{ csrf_token or '' }}" />
   <title>{% block title %}Northstar EMR Migration Portal{% endblock %}</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
@@ -53,6 +54,15 @@
     {% block content %}{% endblock %}
   </main>
   <script>
+    function getCsrfToken() {
+      const meta = document.querySelector('meta[name="csrf-token"]');
+      if (meta && meta.content) return meta.content;
+      const m = document.cookie.match(/(?:^|;\s*)migration_csrf=([^;]+)/);
+      return m ? decodeURIComponent(m[1]) : '';
+    }
+    function csrfHeaders(extra = {}) {
+      return Object.assign({ 'X-CSRF-Token': getCsrfToken() }, extra);
+    }
     function showToast(msg, ok = true) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -60,7 +70,7 @@
       el.style.display = 'block';
     }
     async function logout() {
-      await fetch('/api/auth/logout', { method: 'POST' });
+      await fetch('/api/auth/logout', { method: 'POST', headers: csrfHeaders() });
       window.location.href = '/';
     }
   </script>

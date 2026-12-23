@@ -121,7 +121,7 @@ async function handleCreateJob(e) {
   e.preventDefault();
   const res = await fetch('/api/jobs', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: csrfHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       clinic_id: document.getElementById('job-clinic').value,
       adapter_name: document.getElementById('job-adapter').value,

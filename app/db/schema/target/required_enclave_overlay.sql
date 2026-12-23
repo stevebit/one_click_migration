@@ -75,3 +75,37 @@ CREATE TABLE IF NOT EXISTS public.migration_warnings (
     UNIQUE (source_system, source_record_key)
 );
 
+-- Single-clinic enclave identity binding so Clinic A cannot accidentally write to Clinic B's enclave.
+CREATE TABLE IF NOT EXISTS public.enclave_clinic_binding (
+    id integer PRIMARY KEY CHECK (id = 1),
+    clinic_id uuid NOT NULL,
+    enclave_identifier text NOT NULL,
+    bound_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+-- Enforce append-only immutability on enclave audit_logs at trigger level (blocks UPDATE, DELETE, and TRUNCATE even for superuser/table owner).
+CREATE OR REPLACE FUNCTION public.prevent_audit_logs_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'audit_logs is append-only; UPDATE, DELETE, and TRUNCATE are prohibited'
+        USING ERRCODE = '42501';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_audit_logs_append_only ON public.audit_logs;
+CREATE TRIGGER trg_audit_logs_append_only
+    BEFORE UPDATE OR DELETE ON public.audit_logs
+    FOR EACH ROW
+    EXECUTE FUNCTION public.prevent_audit_logs_mutation();
+
+DROP TRIGGER IF EXISTS trg_audit_logs_no_truncate ON public.audit_logs;
+CREATE TRIGGER trg_audit_logs_no_truncate
+    BEFORE TRUNCATE ON public.audit_logs
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION public.prevent_audit_logs_mutation();
+
+-- Least-privilege application role creation and grants are injected at container init via
+-- app/db/init/099_init_enclave_roles.sh using environment variables (never hardcoded in schema SQL).
+

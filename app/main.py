@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -17,31 +22,65 @@ from app.config import get_settings
 from app.core.archive import generate_completion_certificate_pdf
 from app.core.audit import write_staging_audit
 from app.core.auth import (
+    CSRF_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    AccountLockedError,
     AuthenticatedUser,
+    _lookup_session,
     authenticate_user,
-    create_access_token,
+    create_session,
     decode_access_token,
     enforce_clinic_scope,
     enforce_clinician_signoff_authority,
+    extract_request_token,
     get_current_user,
-    load_user_by_id,
+    get_optional_user,
     require_roles,
+    revoke_session,
+    verify_csrf_for_cookie_request,
 )
 from app.core.cutover_writer import PreflightError, RollbackBlockedError, execute_cutover, rollback_batch
 from app.core.encryption import FieldEncryptor
-from app.core.jobs import IllegalStateTransitionError, JobAlreadyProcessingError, create_job, get_job, transition_job
+from app.core.jobs import (
+    IllegalStateTransitionError,
+    JobAlreadyProcessingError,
+    create_job,
+    get_job,
+    queue_dry_run,
+    transition_job,
+)
 from app.core.pipeline import run_dry_run_pipeline
-from app.core.staging_wipe import WipeBlockedError, execute_staging_wipe
+from app.core.staging_wipe import (
+    WipeBlockedError,
+    confirm_staging_destruction,
+    count_quarantined_dicom_files,
+    execute_staging_wipe,
+)
 from app.core.upload import (
+    STREAM_CHUNK_SIZE,
+    UPLOADABLE_JOB_STATUSES,
+    PayloadTooLargeError,
     SecurityScanError,
+    UploadSessionScopeError,
     complete_chunked_upload,
+    complete_sas_upload,
+    get_job_scratch_dir,
+    get_malware_scanner,
     get_storage,
     init_chunked_upload,
-    save_upload_chunk,
-    store_original_file,
+    prepare_sas_upload,
+    save_upload_chunk_from_path,
+    store_original_file_from_path,
+    validate_file_role,
 )
-from app.core.validator import record_cutover_signoff, record_final_acceptance, resolve_duplicate_patient
-from app.db.session import enclave_conn, staging_conn
+from app.core.validator import (
+    accept_failed_patient,
+    mark_sample_chart_reviewed,
+    record_cutover_signoff,
+    record_final_acceptance,
+    resolve_duplicate_patient,
+)
+from app.db.session import enclave_conn_for_clinic, staging_conn
 
 app = FastAPI(
     title="Northstar One-Click EMR Migration Platform",
@@ -50,6 +89,33 @@ app = FastAPI(
 )
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
+
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+
+@app.middleware("http")
+async def security_and_phi_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    settings = get_settings()
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Content-Security-Policy", _CSP_HEADER)
+    if request.url.path not in {"/health", "/ready"}:
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        response.headers["Pragma"] = "no-cache"
+    if settings.app_env != "local":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 
 class LoginRequest(BaseModel):
@@ -69,6 +135,17 @@ class ChunkInitRequest(BaseModel):
     total_chunks: int
 
 
+class SASUploadPrepareRequest(BaseModel):
+    file_role: str
+    original_filename: str
+    expected_size_bytes: int | None = None
+    ttl_minutes: int = 30
+
+
+class QueueDryRunRequest(BaseModel):
+    enable_ai_suggestions: bool = False
+
+
 class SignoffRequest(BaseModel):
     acknowledged_scope_limits: list[str] = []
     notes: str | None = None
@@ -82,21 +159,111 @@ class DuplicateResolutionRequest(BaseModel):
     action: str  # 'skip_duplicate' or 'keep_separate'
 
 
+class AcceptFailedPatientRequest(BaseModel):
+    reason: str
+    reason_code: str = "clinician_accepted_failed_patient"
+
+
+class ConfirmDestructionRequest(BaseModel):
+    confirm_key_purged: bool = False
+    confirm_backup_retention_expired: bool = False
+
+
+def _enforce_job_uploadable(job: dict[str, Any]) -> None:
+    """Reject uploads unless the job is in an explicit pre-scan uploadable status."""
+    if job["status"] not in UPLOADABLE_JOB_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"upload_not_allowed_in_status:{job['status']}",
+        )
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "version": __version__}
 
 
+@app.get("/ready")
+def ready() -> JSONResponse:
+    """Readiness probe verifying staging DB, Blob storage, and malware scanner (ClamAV ping)."""
+    checks: dict[str, str] = {}
+
+    try:
+        with staging_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        checks["staging_db"] = "ok"
+    except Exception:
+        checks["staging_db"] = "unavailable"
+
+    try:
+        checks["blob_storage"] = "ok" if get_storage().ping() else "unavailable"
+    except Exception:
+        checks["blob_storage"] = "unavailable"
+
+    try:
+        checks["malware_scanner"] = "ok" if get_malware_scanner().ping() else "unavailable"
+    except Exception:
+        checks["malware_scanner"] = "unavailable"
+
+    all_ok = all(v == "ok" for v in checks.values())
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"status": "ready" if all_ok else "degraded", "version": __version__, "checks": checks},
+    )
+
+
 @app.post("/api/auth/login")
-def login(body: LoginRequest, response: Response) -> dict[str, Any]:
+def login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+    settings = get_settings()
+    client_ip = request.client.host if request.client else None
     with staging_conn() as conn:
-        user = authenticate_user(conn, body.email, body.password)
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_credentials")
-    token = create_access_token(user)
-    response.set_cookie("migration_session", token, httponly=True, samesite="lax")
+        try:
+            user = authenticate_user(conn, body.email, body.password, client_ip=client_ip)
+        except AccountLockedError as exc:
+            conn.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="account_locked",
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from exc
+        if not user:
+            conn.commit()
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_credentials")
+        token, csrf_token, session_id = create_session(conn, user)
+        write_staging_audit(
+            conn,
+            clinic_id=user.clinic_id,
+            job_id=None,
+            event_type="user_login",
+            action="login",
+            resource_type="migration_session",
+            resource_id=session_id,
+            actor_id=user.id,
+            actor_role=user.role,
+        )
+        conn.commit()
+    is_secure = settings.app_env != "local"
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=is_secure,
+        path="/",
+    )
+    response.set_cookie(
+        CSRF_COOKIE_NAME,
+        csrf_token,
+        httponly=False,
+        samesite="lax",
+        secure=is_secure,
+        path="/",
+    )
     return {
         "access_token": token,
+        "csrf_token": csrf_token,
         "user": {
             "id": str(user.id),
             "clinic_id": str(user.clinic_id) if user.clinic_id else None,
@@ -108,26 +275,44 @@ def login(body: LoginRequest, response: Response) -> dict[str, Any]:
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response) -> dict[str, bool]:
-    response.delete_cookie("migration_session")
+def logout(request: Request, response: Response) -> dict[str, bool]:
+    settings = get_settings()
+    token, auth_source = extract_request_token(request)
+    if token:
+        with staging_conn() as conn:
+            if auth_source == "cookie":
+                try:
+                    payload = decode_access_token(token)
+                    session_row = _lookup_session(conn, payload, touch_activity=False)
+                except HTTPException:
+                    session_row = None
+                verify_csrf_for_cookie_request(request, session_row)
+            revoked_id = revoke_session(conn, token)
+            if revoked_id:
+                try:
+                    payload = decode_access_token(token, allow_expired=True)
+                except HTTPException:
+                    payload = {}
+                write_staging_audit(
+                    conn,
+                    clinic_id=payload.get("clinic_id"),
+                    job_id=None,
+                    event_type="user_logout",
+                    action="logout",
+                    resource_type="migration_session",
+                    resource_id=revoked_id,
+                    actor_id=payload.get("sub"),
+                    actor_role=payload.get("role"),
+                )
+            conn.commit()
+    is_secure = settings.app_env != "local"
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/", samesite="lax", secure=is_secure)
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/", samesite="lax", secure=is_secure)
     return {"ok": True}
 
 
 def _get_optional_user(request: Request) -> AuthenticatedUser | None:
-    token: str | None = None
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        token = auth_header[7:].strip()
-    elif request.cookies.get("migration_session"):
-        token = request.cookies.get("migration_session")
-    if not token:
-        return None
-    try:
-        payload = decode_access_token(token)
-        with staging_conn() as conn:
-            return load_user_by_id(conn, payload["sub"])
-    except HTTPException:
-        return None
+    return get_optional_user(request)
 
 
 @app.get("/api/clinics")
@@ -158,11 +343,11 @@ def list_jobs(user: AuthenticatedUser = Depends(get_current_user)) -> list[dict[
         with conn.cursor() as cur:
             if user.role == "northstar_operator":
                 cur.execute(
-                    "SELECT id, clinic_id, adapter_name, mode, status, created_at FROM public.migration_jobs ORDER BY created_at DESC LIMIT 50"
+                    "SELECT id, clinic_id, adapter_name, mode, status, enable_ai_suggestions, created_at FROM public.migration_jobs ORDER BY created_at DESC LIMIT 50"
                 )
             else:
                 cur.execute(
-                    "SELECT id, clinic_id, adapter_name, mode, status, created_at FROM public.migration_jobs WHERE clinic_id = %s ORDER BY created_at DESC LIMIT 50",
+                    "SELECT id, clinic_id, adapter_name, mode, status, enable_ai_suggestions, created_at FROM public.migration_jobs WHERE clinic_id = %s ORDER BY created_at DESC LIMIT 50",
                     (str(user.clinic_id),),
                 )
             return [
@@ -172,6 +357,7 @@ def list_jobs(user: AuthenticatedUser = Depends(get_current_user)) -> list[dict[
                     "adapter_name": r["adapter_name"],
                     "mode": r["mode"],
                     "status": r["status"],
+                    "enable_ai_suggestions": bool(r.get("enable_ai_suggestions", False)),
                     "created_at": str(r["created_at"]),
                 }
                 for r in cur.fetchall()
@@ -225,6 +411,7 @@ def api_get_job(job_id: UUID, user: AuthenticatedUser = Depends(get_current_user
         "adapter_name": job["adapter_name"],
         "mode": job["mode"],
         "status": job["status"],
+        "enable_ai_suggestions": bool(job.get("enable_ai_suggestions", False)),
         "mapper_version": job["mapper_version"],
         "staged_data_hash": job["staged_data_hash"],
         "reconciliation": job["reconciliation_json"],
@@ -240,23 +427,77 @@ async def api_upload_file(
     file: UploadFile = File(...),
     user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
 ) -> dict[str, Any]:
-    data = await file.read()
+    settings = get_settings()
+    try:
+        validate_file_role(file_role)
+    except SecurityScanError as exc:
+        raise HTTPException(status_code=400, detail=exc.reason_code) from exc
     with staging_conn() as conn:
         job = get_job(conn, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
-        rec = store_original_file(
-            conn,
-            job_id=job_id,
-            clinic_id=job["clinic_id"],
-            file_role=file_role,
-            original_filename=file.filename or "upload.bin",
-            data=data,
-            uploaded_by=user.id,
-            actor_role=user.role,
-        )
-        conn.commit()
+        _enforce_job_uploadable(job)
+        clinic_id = job["clinic_id"]
+
+    scratch_dir = get_job_scratch_dir(job_id)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="upload_", dir=str(scratch_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        with os.fdopen(tmp_fd, "wb") as out_fh:
+            while True:
+                chunk = await file.read(STREAM_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > settings.max_upload_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="payload_too_large",
+                    )
+                hasher.update(chunk)
+                out_fh.write(chunk)
+        digest = hasher.hexdigest()
+
+        with staging_conn() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR SHARE", (str(job_id),))
+                    locked_job = cur.fetchone()
+                if not locked_job:
+                    raise HTTPException(status_code=404, detail="job_not_found")
+                _enforce_job_uploadable(dict(locked_job))
+                rec = store_original_file_from_path(
+                    conn,
+                    job_id=job_id,
+                    clinic_id=clinic_id,
+                    file_role=file_role,
+                    original_filename=file.filename or "upload.bin",
+                    file_path=tmp_path,
+                    size_bytes=total_bytes,
+                    sha256=digest,
+                    uploaded_by=user.id,
+                    actor_role=user.role,
+                    upload_method="multipart",
+                )
+                conn.commit()
+            except PayloadTooLargeError as exc:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="payload_too_large",
+                ) from exc
+            except SecurityScanError as exc:
+                conn.rollback()
+                raise HTTPException(status_code=400, detail=exc.reason_code) from exc
+            except ValueError as exc:
+                conn.rollback()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
+        tmp_path.unlink(missing_ok=True)
     return {"file_id": str(rec["id"]), "sha256": rec["sha256"], "size_bytes": rec["size_bytes"]}
 
 
@@ -267,20 +508,31 @@ def api_chunk_init(
     user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
 ) -> dict[str, Any]:
     with staging_conn() as conn:
-        job = get_job(conn, job_id)
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR SHARE", (str(job_id),))
+            job = cur.fetchone()
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
-        enforce_clinic_scope(user, job["clinic_id"])
-        sess = init_chunked_upload(
-            conn,
-            job_id=job_id,
-            clinic_id=job["clinic_id"],
-            file_role=body.file_role,
-            original_filename=body.original_filename,
-            total_chunks=body.total_chunks,
-            created_by=user.id,
-        )
-        conn.commit()
+        job_dict = dict(job)
+        enforce_clinic_scope(user, job_dict["clinic_id"])
+        _enforce_job_uploadable(job_dict)
+        try:
+            sess = init_chunked_upload(
+                conn,
+                job_id=job_id,
+                clinic_id=job_dict["clinic_id"],
+                file_role=body.file_role,
+                original_filename=body.original_filename,
+                total_chunks=body.total_chunks,
+                created_by=user.id,
+            )
+            conn.commit()
+        except SecurityScanError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=exc.reason_code) from exc
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"session_id": str(sess["id"]), "total_chunks": sess["total_chunks"]}
 
 
@@ -291,16 +543,82 @@ async def api_chunk_put(
     request: Request,
     user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
 ) -> dict[str, Any]:
-    data = await request.body()
+    settings = get_settings()
+    cl_hdr = request.headers.get("content-length")
+    if cl_hdr:
+        try:
+            if int(cl_hdr) > settings.max_upload_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="payload_too_large",
+                )
+        except ValueError:
+            pass
+
     with staging_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT clinic_id FROM public.migration_upload_sessions WHERE id = %s", (str(session_id),))
+            cur.execute(
+                "SELECT job_id, clinic_id, received_bytes FROM public.migration_upload_sessions WHERE id = %s",
+                (str(session_id),),
+            )
             row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="session_not_found")
         enforce_clinic_scope(user, row["clinic_id"])
-        sess = save_upload_chunk(conn, session_id=session_id, chunk_index=chunk_index, data=data)
-        conn.commit()
+        job_id = row["job_id"]
+        job = get_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        _enforce_job_uploadable(job)
+        prior_bytes = int(row.get("received_bytes") or 0)
+
+    scratch_dir = get_job_scratch_dir(job_id)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="chunk_", dir=str(scratch_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        chunk_bytes = 0
+        with os.fdopen(tmp_fd, "wb") as out_fh:
+            async for part in request.stream():
+                if not part:
+                    continue
+                chunk_bytes += len(part)
+                if chunk_bytes > settings.max_upload_bytes or (prior_bytes + chunk_bytes) > settings.max_upload_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="payload_too_large",
+                    )
+                out_fh.write(part)
+
+        with staging_conn() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR SHARE", (str(job_id),))
+                    locked_job = cur.fetchone()
+                if not locked_job:
+                    raise HTTPException(status_code=404, detail="job_not_found")
+                _enforce_job_uploadable(dict(locked_job))
+                sess = save_upload_chunk_from_path(
+                    conn,
+                    session_id=session_id,
+                    chunk_index=chunk_index,
+                    file_path=tmp_path,
+                    chunk_size=chunk_bytes,
+                )
+                conn.commit()
+            except PayloadTooLargeError as exc:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="payload_too_large",
+                ) from exc
+            except SecurityScanError as exc:
+                conn.rollback()
+                raise HTTPException(status_code=400, detail=exc.reason_code) from exc
+            except ValueError as exc:
+                conn.rollback()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return {"session_id": str(sess["id"]), "received_chunks": sess["received_chunks"]}
 
 
@@ -311,20 +629,162 @@ def api_chunk_complete(
 ) -> dict[str, Any]:
     with staging_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT clinic_id FROM public.migration_upload_sessions WHERE id = %s", (str(session_id),))
+            cur.execute("SELECT job_id, clinic_id FROM public.migration_upload_sessions WHERE id = %s", (str(session_id),))
             row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="session_not_found")
         enforce_clinic_scope(user, row["clinic_id"])
-        rec = complete_chunked_upload(conn, session_id=session_id, actor_id=user.id, actor_role=user.role)
-        conn.commit()
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR SHARE", (str(row["job_id"]),))
+            locked_job = cur.fetchone()
+        if not locked_job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        _enforce_job_uploadable(dict(locked_job))
+        try:
+            rec = complete_chunked_upload(conn, session_id=session_id, actor_id=user.id, actor_role=user.role)
+            conn.commit()
+        except PayloadTooLargeError as exc:
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="payload_too_large",
+            ) from exc
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"file_id": str(rec["id"]), "sha256": rec["sha256"], "size_bytes": rec["size_bytes"]}
+
+
+@app.post("/api/jobs/{job_id}/uploads/sas")
+def api_prepare_sas_upload(
+    job_id: UUID,
+    body: SASUploadPrepareRequest,
+    user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
+) -> dict[str, Any]:
+    with staging_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR SHARE", (str(job_id),))
+            job = cur.fetchone()
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        job_dict = dict(job)
+        enforce_clinic_scope(user, job_dict["clinic_id"])
+        _enforce_job_uploadable(job_dict)
+        try:
+            res = prepare_sas_upload(
+                conn,
+                job_id=job_id,
+                clinic_id=job_dict["clinic_id"],
+                file_role=body.file_role,
+                original_filename=body.original_filename,
+                expected_size_bytes=body.expected_size_bytes,
+                created_by=user.id,
+                actor_role=user.role,
+                ttl_minutes=body.ttl_minutes,
+            )
+            conn.commit()
+        except PayloadTooLargeError as exc:
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="payload_too_large",
+            ) from exc
+        except (SecurityScanError, ValueError, NotImplementedError) as exc:
+            conn.rollback()
+            detail = exc.reason_code if isinstance(exc, SecurityScanError) else str(exc)
+            raise HTTPException(status_code=400, detail=detail) from exc
+    return res
+
+
+@app.post("/api/jobs/{job_id}/uploads/sas/{session_id}/complete")
+def api_complete_sas_upload(
+    job_id: UUID,
+    session_id: UUID,
+    user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
+) -> dict[str, Any]:
+    with staging_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR SHARE", (str(job_id),))
+            job = cur.fetchone()
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        job_dict = dict(job)
+        enforce_clinic_scope(user, job_dict["clinic_id"])
+        _enforce_job_uploadable(job_dict)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT job_id, clinic_id FROM public.migration_upload_sessions WHERE id = %s",
+                (str(session_id),),
+            )
+            sess_row = cur.fetchone()
+        if not sess_row:
+            raise HTTPException(status_code=404, detail="session_not_found")
+        if str(sess_row["clinic_id"]) != str(job_dict["clinic_id"]):
+            raise HTTPException(status_code=403, detail="sas_session_clinic_mismatch")
+        if str(sess_row["job_id"]) != str(job_id):
+            raise HTTPException(status_code=403, detail="sas_session_job_mismatch")
+        try:
+            rec = complete_sas_upload(
+                conn,
+                session_id=session_id,
+                actor_id=user.id,
+                actor_role=user.role,
+                expected_job_id=job_id,
+                expected_clinic_id=job_dict["clinic_id"],
+            )
+            conn.commit()
+        except UploadSessionScopeError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except PayloadTooLargeError as exc:
+            conn.commit()  # persist aborted session status
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="payload_too_large",
+            ) from exc
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"file_id": str(rec["id"]), "sha256": rec["sha256"], "size_bytes": rec["size_bytes"]}
+
+
+@app.post("/api/jobs/{job_id}/queue-dry-run")
+def api_queue_dry_run(
+    job_id: UUID,
+    body: QueueDryRunRequest | None = None,
+    enable_ai_suggestions: bool = False,
+    user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
+) -> dict[str, Any]:
+    ai_flag = body.enable_ai_suggestions if body is not None else enable_ai_suggestions
+    with staging_conn() as conn:
+        job = get_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        enforce_clinic_scope(user, job["clinic_id"])
+        try:
+            updated = queue_dry_run(
+                conn,
+                job_id=job_id,
+                enable_ai_suggestions=ai_flag,
+                actor_id=user.id,
+                actor_role=user.role,
+            )
+            conn.commit()
+        except (IllegalStateTransitionError, ValueError) as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "job_id": str(updated["id"]),
+        "status": updated["status"],
+        "enable_ai_suggestions": bool(updated["enable_ai_suggestions"]),
+    }
 
 
 @app.post("/api/jobs/{job_id}/dry-run")
 def api_dry_run(
     job_id: UUID,
     enable_ai_suggestions: bool = False,
+    background: bool = False,
     user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
 ) -> dict[str, Any]:
     with staging_conn() as sconn:
@@ -332,8 +792,26 @@ def api_dry_run(
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
+        if background:
+            try:
+                updated = queue_dry_run(
+                    sconn,
+                    job_id=job_id,
+                    enable_ai_suggestions=enable_ai_suggestions,
+                    actor_id=user.id,
+                    actor_role=user.role,
+                )
+                sconn.commit()
+            except (IllegalStateTransitionError, ValueError) as exc:
+                sconn.rollback()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "job_id": str(updated["id"]),
+                "status": updated["status"],
+                "enable_ai_suggestions": bool(updated["enable_ai_suggestions"]),
+            }
         try:
-            with enclave_conn() as econn:
+            with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
                 report = run_dry_run_pipeline(
                     sconn,
                     econn,
@@ -347,6 +825,21 @@ def api_dry_run(
             raise HTTPException(status_code=409, detail="job_already_processing") from exc
         except SecurityScanError as exc:
             sconn.rollback()
+            if exc.reason_code != "no_files_uploaded":
+                try:
+                    cur_job = get_job(sconn, job_id)
+                    if cur_job and cur_job["status"] in {"uploaded", "queued_dry_run", "scanned"}:
+                        transition_job(
+                            sconn,
+                            job_id=job_id,
+                            to_status="failed",
+                            actor_id=user.id,
+                            actor_role=user.role,
+                            error_code=exc.reason_code,
+                        )
+                        sconn.commit()
+                except Exception:
+                    sconn.rollback()
             raise HTTPException(status_code=400, detail=exc.reason_code) from exc
         except ValueError as exc:
             sconn.rollback()
@@ -368,6 +861,30 @@ def api_resolve_duplicate_patient(
                 job_id=job_id,
                 patient_staging_id=patient_staging_id,
                 action=body.action,
+                user=user,
+            )
+            conn.commit()
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return res
+
+
+@app.post("/api/jobs/{job_id}/patients/{patient_staging_id}/accept-failed")
+def api_accept_failed_patient(
+    job_id: UUID,
+    patient_staging_id: UUID,
+    body: AcceptFailedPatientRequest,
+    user: AuthenticatedUser = Depends(require_roles("clinic_clinician")),
+) -> dict[str, Any]:
+    with staging_conn() as conn:
+        try:
+            res = accept_failed_patient(
+                conn,
+                job_id=job_id,
+                patient_staging_id=patient_staging_id,
+                reason=body.reason,
+                reason_code=body.reason_code,
                 user=user,
             )
             conn.commit()
@@ -486,7 +1003,7 @@ def api_execute_cutover(
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
         try:
-            with enclave_conn() as econn:
+            with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
                 result = execute_cutover(sconn, econn, job_id=job_id, actor_id=user.id, actor_role=user.role)
         except JobAlreadyProcessingError as exc:
             sconn.rollback()
@@ -508,7 +1025,7 @@ def api_rollback(
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
         try:
-            with enclave_conn() as econn:
+            with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
                 result = rollback_batch(sconn, econn, job_id=job_id, actor_id=user.id, actor_role=user.role)
         except (RollbackBlockedError, IllegalStateTransitionError, ValueError) as exc:
             sconn.rollback()
@@ -536,6 +1053,7 @@ def api_final_acceptance(
 def api_wipe(
     job_id: UUID,
     confirm_key_purged: bool = False,
+    confirm_dicom_disposition: bool = False,
     user: AuthenticatedUser = Depends(require_roles("clinic_clinician", "northstar_operator")),
 ) -> dict[str, Any]:
     with staging_conn() as sconn:
@@ -544,7 +1062,7 @@ def api_wipe(
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
         try:
-            with enclave_conn() as econn:
+            with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
                 dest = execute_staging_wipe(
                     sconn,
                     econn,
@@ -552,6 +1070,7 @@ def api_wipe(
                     actor_id=user.id,
                     actor_role=user.role,
                     confirm_key_purged=confirm_key_purged,
+                    confirm_dicom_disposition=confirm_dicom_disposition,
                 )
         except WipeBlockedError as exc:
             sconn.rollback()
@@ -559,8 +1078,50 @@ def api_wipe(
     return {
         "destruction_id": str(dest["id"]),
         "status": dest["status"],
+        "destruction_confirmed": dest["status"] == "destruction_confirmed",
+        "key_purged": bool(dest["key_purged"]),
         "blobs_deleted": dest["blobs_deleted"],
         "rows_deleted": dest["rows_deleted"],
+    }
+
+
+@app.post("/api/jobs/{job_id}/confirm-destruction")
+def api_confirm_destruction(
+    job_id: UUID,
+    body: ConfirmDestructionRequest | None = None,
+    confirm_key_purged: bool = False,
+    confirm_backup_retention_expired: bool = False,
+    user: AuthenticatedUser = Depends(require_roles("clinic_clinician", "northstar_operator")),
+) -> dict[str, Any]:
+    key_purged_flag = body.confirm_key_purged if body is not None else confirm_key_purged
+    backup_expired_flag = (
+        body.confirm_backup_retention_expired if body is not None else confirm_backup_retention_expired
+    )
+    with staging_conn() as sconn:
+        job = get_job(sconn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        enforce_clinic_scope(user, job["clinic_id"])
+        try:
+            with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
+                dest = confirm_staging_destruction(
+                    sconn,
+                    econn,
+                    job_id=job_id,
+                    actor_id=user.id,
+                    actor_role=user.role,
+                    confirm_key_purged=key_purged_flag,
+                    confirm_backup_retention_expired=backup_expired_flag,
+                )
+        except WipeBlockedError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "destruction_id": str(dest["id"]),
+        "status": dest["status"],
+        "destruction_confirmed": dest["status"] == "destruction_confirmed",
+        "key_purged": bool(dest["key_purged"]),
+        "confirmed_at": str(dest["confirmed_at"]) if dest.get("confirmed_at") else None,
     }
 
 
@@ -629,6 +1190,7 @@ def ui_dashboard(request: Request) -> HTMLResponse:
             "adapters": list(ADAPTERS.values()),
             "version": __version__,
             "user": user,
+            "csrf_token": user.csrf_token if user else "",
             "clinics": clinics,
             "jobs": jobs,
         },
@@ -639,40 +1201,90 @@ def ui_dashboard(request: Request) -> HTMLResponse:
 def ui_job_detail(
     job_id: UUID,
     request: Request,
+    warning_page: int = Query(default=1, ge=1),
+    warning_page_size: int = Query(default=50, ge=1, le=200),
+    warning_severity: str | None = Query(default=None),
+    warning_category: str | None = Query(default=None),
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> HTMLResponse:
-    encryptor = FieldEncryptor()
+    valid_severities = {"blocking", "warning", "info"}
+    sev_filter = warning_severity if warning_severity in valid_severities else None
+    cat_filter = (warning_category or "").strip() or None
+
     with staging_conn() as conn:
         job = get_job(conn, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
+        encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, source_patient_key, parse_status, dedup_status, risk_score,
-                       risk_reasons, sample_selected, sample_reviewed, archive_source
-                FROM public.migration_patients
-                WHERE job_id = %s
-                ORDER BY sample_selected DESC, risk_score DESC
+                SELECT p.id, p.source_patient_key, p.parse_status, p.dedup_status, p.risk_score,
+                       p.risk_reasons, p.sample_selected, p.sample_reviewed, p.archive_source, p.error_code,
+                       EXISTS (
+                           SELECT 1 FROM public.migration_records r
+                           WHERE r.job_id = p.job_id AND r.patient_staging_id = p.id
+                       ) AND NOT EXISTS (
+                           SELECT 1 FROM public.migration_records r
+                           WHERE r.job_id = p.job_id AND r.patient_staging_id = p.id AND r.cutover_status != 'skipped'
+                       ) AS is_skipped,
+                       EXISTS (
+                           SELECT 1 FROM public.migration_warnings w
+                           WHERE w.job_id = p.job_id
+                             AND w.patient_staging_id = p.id
+                             AND w.severity = 'blocking'
+                             AND w.warning_code LIKE 'intra_job_duplicate%%'
+                             AND w.resolved = false
+                       ) AS has_unresolved_duplicate
+                FROM public.migration_patients p
+                WHERE p.job_id = %s
+                ORDER BY p.sample_selected DESC, p.risk_score DESC, p.source_patient_key ASC
                 """,
                 (str(job_id),),
             )
-            patients = cur.fetchall()
+            patients = [dict(r) for r in cur.fetchall()]
             cur.execute(
                 "SELECT id, file_role, original_filename, size_bytes, scan_status FROM public.migration_files WHERE job_id = %s ORDER BY created_at",
                 (str(job_id),),
             )
             files = cur.fetchall()
+
+            # Distinct warning categories for filter dropdown
             cur.execute(
-                """
+                "SELECT DISTINCT clinical_category FROM public.migration_warnings WHERE job_id = %s ORDER BY clinical_category",
+                (str(job_id),),
+            )
+            warning_categories = [r["clinical_category"] for r in cur.fetchall()]
+
+            where_clauses = ["job_id = %s"]
+            where_params: list[Any] = [str(job_id)]
+            if sev_filter:
+                where_clauses.append("severity = %s")
+                where_params.append(sev_filter)
+            if cat_filter:
+                where_clauses.append("clinical_category = %s")
+                where_params.append(cat_filter)
+            where_sql = " AND ".join(where_clauses)
+
+            cur.execute(
+                f"SELECT count(*) AS cnt FROM public.migration_warnings WHERE {where_sql}",
+                where_params,
+            )
+            warnings_total = int(cur.fetchone()["cnt"])
+            warnings_total_pages = max(1, math.ceil(warnings_total / warning_page_size))
+            effective_page = min(warning_page, warnings_total_pages)
+            offset = (effective_page - 1) * warning_page_size
+
+            cur.execute(
+                f"""
                 SELECT id, clinical_category, warning_code, severity, source_path, encrypted_raw_text, resolved
                 FROM public.migration_warnings
-                WHERE job_id = %s
-                ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, created_at
-                LIMIT 50
+                WHERE {where_sql}
+                ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, created_at, id
+                LIMIT %s OFFSET %s
                 """,
-                (str(job_id),),
+                [*where_params, warning_page_size, offset],
             )
             warnings = [
                 {
@@ -706,6 +1318,40 @@ def ui_job_detail(
                 }
                 for s in cur.fetchall()
             ]
+
+            cur.execute(
+                """
+                SELECT id, status, key_purged, requested_at, confirmed_at
+                FROM public.migration_destruction_records
+                WHERE job_id = %s
+                ORDER BY requested_at DESC
+                LIMIT 1
+                """,
+                (str(job_id),),
+            )
+            dest_row = cur.fetchone()
+            destruction_record = dict(dest_row) if dest_row else None
+        quarantined_dicom_count = (
+            count_quarantined_dicom_files(conn, job_id=job_id)
+            if job["status"] == "accepted"
+            else 0
+        )
+
+    active_samples = [p for p in patients if p["sample_selected"] and p["parse_status"] == "parsed" and not p["is_skipped"]]
+    samples_total = len(active_samples)
+    samples_reviewed = sum(1 for p in active_samples if p["sample_reviewed"])
+
+    def _warning_page_url(page_num: int) -> str:
+        params: dict[str, Any] = {
+            "warning_page": page_num,
+            "warning_page_size": warning_page_size,
+        }
+        if sev_filter:
+            params["warning_severity"] = sev_filter
+        if cat_filter:
+            params["warning_category"] = cat_filter
+        return f"/ui/jobs/{job_id}?{urlencode(params)}"
+
     return templates.TemplateResponse(
         request=request,
         name="job_detail.html",
@@ -714,8 +1360,22 @@ def ui_job_detail(
             "patients": patients,
             "files": files,
             "warnings": warnings,
+            "warnings_total": warnings_total,
+            "warning_page": effective_page,
+            "warning_page_size": warning_page_size,
+            "warnings_total_pages": warnings_total_pages,
+            "warning_severity": sev_filter or "",
+            "warning_category": cat_filter or "",
+            "warning_categories": warning_categories,
+            "warning_prev_url": _warning_page_url(effective_page - 1) if effective_page > 1 else None,
+            "warning_next_url": _warning_page_url(effective_page + 1) if effective_page < warnings_total_pages else None,
+            "samples_total": samples_total,
+            "samples_reviewed": samples_reviewed,
             "ai_suggestions": ai_suggestions,
+            "quarantined_dicom_count": quarantined_dicom_count,
+            "destruction_record": destruction_record,
             "user": user,
+            "csrf_token": user.csrf_token or "",
         },
     )
 
@@ -729,13 +1389,13 @@ def ui_sample_chart_comparison(
 ) -> HTMLResponse:
     """Side-by-side raw source CDS XML vs mapped Northstar FHIR R4 chart for clinician sign-off."""
     settings = get_settings()
-    encryptor = FieldEncryptor()
     storage = get_storage()
     with staging_conn() as conn:
         job = get_job(conn, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
+        encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT * FROM public.migration_patients WHERE id = %s AND job_id = %s",
@@ -744,6 +1404,7 @@ def ui_sample_chart_comparison(
             pat = cur.fetchone()
             if not pat:
                 raise HTTPException(status_code=404, detail="patient_not_found")
+            pat_dict = dict(pat)
             cur.execute(
                 """
                 SELECT target_table, source_record_key, encrypted_row_json
@@ -781,6 +1442,9 @@ def ui_sample_chart_comparison(
                 }
                 for w in cur.fetchall()
             ]
+        # Mark sample chart reviewed when viewed by a clinician
+        if mark_sample_chart_reviewed(conn, job_id=job_id, patient_staging_id=patient_staging_id, user=user):
+            pat_dict["sample_reviewed"] = True
         # Audit chart view (BUILD_SPEC 4.3)
         write_staging_audit(
             conn,
@@ -796,8 +1460,8 @@ def ui_sample_chart_comparison(
         conn.commit()
 
     raw_xml_text = ""
-    if pat["encrypted_raw_xml_path"] and storage.exists(settings.staging_container, pat["encrypted_raw_xml_path"]):
-        enc_xml = storage.get_bytes(settings.staging_container, pat["encrypted_raw_xml_path"]).decode("ascii")
+    if pat_dict["encrypted_raw_xml_path"] and storage.exists(settings.staging_container, pat_dict["encrypted_raw_xml_path"]):
+        enc_xml = storage.get_bytes(settings.staging_container, pat_dict["encrypted_raw_xml_path"]).decode("ascii")
         raw_xml_text = encryptor.decrypt_str(enc_xml) or ""
 
     return templates.TemplateResponse(
@@ -805,10 +1469,11 @@ def ui_sample_chart_comparison(
         name="sample_chart.html",
         context={
             "job": job,
-            "patient": pat,
+            "patient": pat_dict,
             "raw_xml": raw_xml_text,
             "records": recs,
             "warnings": warnings,
             "user": user,
+            "csrf_token": user.csrf_token or "",
         },
     )

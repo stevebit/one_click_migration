@@ -16,7 +16,7 @@ from lxml import etree
 from app.config import get_settings
 from app.core.attachments import ExtractedMedia, extract_inline_base64_media
 from app.core.normalizer import sanitize_xml_bytes
-from app.core.upload import StorageBackend
+from app.core.upload import StorageBackend, sanitize_path_segment
 
 logger = logging.getLogger(__name__)
 _DTD_OR_ENTITY_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -133,6 +133,43 @@ def _extract_strength(section: etree._Element) -> str | None:
     return txt or None
 
 
+def _extract_residual_info(section: etree._Element) -> dict[str, str]:
+    """Extract OntarioMD <ResidualInfo><DataElement><Name>/<Content> entries so OSCAR/Avaros overflow text is never dropped."""
+    out: dict[str, str] = {}
+    for child in section:
+        if isinstance(child.tag, str) and _local(child.tag) == "ResidualInfo":
+            for de in child:
+                if isinstance(de.tag, str) and _local(de.tag) == "DataElement":
+                    name = _child_text(de, "Name")
+                    content = _child_text(de, "Content")
+                    if name and content:
+                        out[name] = content
+    return out
+
+
+def _extract_phones_from_container(container: etree._Element) -> tuple[dict[str, str], str | None]:
+    """Extract PhoneNumber children keyed by phoneNumberType (C/R/W) plus optional work extension."""
+    phones: dict[str, str] = {}
+    work_ext: str | None = None
+    for ch in container:
+        if isinstance(ch.tag, str) and _local(ch.tag) == "PhoneNumber":
+            ptype = (ch.attrib.get("phoneNumberType") or "R").upper()
+            pnum = _child_text(ch, "phoneNumber")
+            if not pnum:
+                ac = _child_text(ch, "areaCode") or ""
+                ex = _child_text(ch, "exchange") or ""
+                nu = _child_text(ch, "number") or ""
+                pnum = "-".join([p for p in (ac, ex, nu) if p]) or None
+            ext = _child_text(ch, "extension")
+            if pnum:
+                phones[ptype] = pnum
+            if ext and ptype == "W":
+                work_ext = ext
+            elif ext and work_ext is None:
+                work_ext = ext
+    return phones, work_ext
+
+
 def _extract_date_parts(elem: etree._Element | None) -> dict[str, str | None]:
     if elem is None:
         return {"full": None, "year_month": None, "year_only": None}
@@ -150,7 +187,17 @@ def _extract_date_parts(elem: etree._Element | None) -> dict[str, str | None]:
     return {"full": full, "year_month": ym, "year_only": yo}
 
 
+def _extract_date_text(parent: etree._Element | None, *names: str) -> str | None:
+    """Extract a date value whether encoded as flat text or nested <FullDate>/<FullDateTime>/<YearMonth>/<YearOnly>."""
+    el = _find_first_child(parent, *names)
+    if el is None:
+        return None
+    parts = _extract_date_parts(el)
+    return parts["full"] or parts["year_month"] or parts["year_only"]
+
+
 # Known structural containers and mapped leaf tags per section for strict zero-drop accounting.
+# Every tag listed here MUST be actively extracted and mapped (or explicitly warned on) — never silently dropped.
 KNOWN_SECTION_TAGS: dict[str, set[str]] = {
     "Demographics": {
         "UniqueVendorIdSequence", "Names", "LegalName", "NamePrefix", "FirstName",
@@ -163,15 +210,16 @@ KNOWN_SECTION_TAGS: dict[str, set[str]] = {
         "Enrolment", "EnrolmentHistory", "EnrolmentStatus", "EnrollmentStatus",
         "EnrolmentDate", "EnrollmentDate", "TerminationDate", "TerminationReason",
         "PreferredLanguage", "PreferredOfficialLanguage", "PreferredSpokenLanguage",
-        "SIN", "Deceased", "PrimaryPhysician", "OHIPPhysicianId", "PrimaryPhysicianCPSO",
-        "Contact", "ContactPurpose", "PurposeAsEnum", "Name",
+        "SIN", "Deceased", "DeceasedDate", "ynIndicatorsimple",
+        "PrimaryPhysician", "OHIPPhysicianId", "PrimaryPhysicianCPSO",
+        "Contact", "ContactPurpose", "PurposeAsEnum", "Relationship", "Name",
         "PersonStatusCode", "PersonStatusAsEnum", "NoteAboutPatient",
+        "FullDate", "FullDateTime", "YearMonth", "YearOnly",
     },
     "AllergiesAndAdverseReactions": {
         "AllergyID", "OffendingAgentDescription", "OffendingAgentCode", "PropertyOfOffendingAgent",
         "ReactionType", "Reaction", "Severity", "StartDate", "FullDate", "YearMonth", "YearOnly",
-        "RecordedDate", "Notes", "LifeStage", "StandardCodingSystem", "StandardCode", "StandardCodeDescription",
-        "ynIndicatorsimple",
+        "RecordedDate", "Notes", "StandardCodingSystem", "StandardCode", "StandardCodeDescription",
     },
     "MedicationsAndTreatments": {
         "MedicationID", "DrugName", "DrugDescription", "DrugIdentificationNumber", "DIN",
@@ -217,6 +265,7 @@ KNOWN_SECTION_TAGS: dict[str, set[str]] = {
     "LaboratoryResults": {
         "LabID", "AccessionNumber", "LabName", "LaboratoryName", "TestName", "TestNameReportedByLab",
         "LOINC", "LabTestCode", "Result", "Value", "Unit", "UnitOfMeasure",
+        "ReferenceRange", "LowLimit", "HighLimit",
         "ReferenceRangeLow", "ReferenceRangeHigh", "ReferenceRangeText",
         "AbnormalFlag", "ResultNormalAbnormalFlag", "resultNormalAbnormalFlagAsEnum",
         "CollectionDateTime", "ResultDateTime", "FullDate", "FullDateTime", "Notes", "OrderingPractitioner",
@@ -345,7 +394,7 @@ def parse_cds_patient_xml(
     content_hash = hashlib.sha256(raw_xml_bytes).hexdigest()
     sanitized, sanitize_warnings = sanitize_xml_bytes(raw_xml_bytes)
 
-    patient_stem = Path(source_file).stem
+    patient_stem = sanitize_path_segment(Path(source_file).stem, fallback="patient")
     working_xml, extracted_media = extract_inline_base64_media(
         sanitized, job_id=job_id, patient_stem=patient_stem, storage=storage
     )
@@ -501,68 +550,227 @@ def parse_cds_patient_xml(
             addr_el = _find_child(section, "Address")
             struct_el = _find_child(addr_el, "Structured") if addr_el is not None else None
             enrol_el = _find_child(section, "Enrolment")
-            enrol_hist_el = _find_child(enrol_el, "EnrolmentHistory") if enrol_el is not None else None
+            enrol_hist_els = (
+                [ch for ch in enrol_el if isinstance(ch.tag, str) and _local(ch.tag) == "EnrolmentHistory"]
+                if enrol_el is not None
+                else []
+            )
+            enrol_hist_el = enrol_hist_els[-1] if enrol_hist_els else None
 
-            phones: dict[str, str] = {}
-            for ch in section:
-                if isinstance(ch.tag, str) and _local(ch.tag) == "PhoneNumber":
-                    ptype = (ch.attrib.get("phoneNumberType") or "R").upper()
-                    pnum = _child_text(ch, "phoneNumber")
-                    if not pnum:
-                        ac = _child_text(ch, "areaCode") or ""
-                        ex = _child_text(ch, "exchange") or ""
-                        nu = _child_text(ch, "number") or ""
-                        pnum = "-".join([p for p in (ac, ex, nu) if p]) or None
-                    if pnum:
-                        phones[ptype] = pnum
+            phones, phone_work_ext = _extract_phones_from_container(section)
+
+            # Address Line1 + optional Line2
+            if struct_el is not None:
+                l1 = _child_text(struct_el, "Line1")
+                l2 = _child_text(struct_el, "Line2")
+                address_line = ", ".join(p for p in (l1, l2) if p) or None
+            else:
+                address_line = _child_text(addr_el, "Formatted") if addr_el is not None else None
+
+            # OtherNames / aliases
+            other_names: list[str] = []
+            if names_el is not None:
+                for on_parent in names_el:
+                    if isinstance(on_parent.tag, str) and _local(on_parent.tag) == "OtherNames":
+                        for on_el in on_parent:
+                            if isinstance(on_el.tag, str) and _local(on_el.tag) == "OtherName":
+                                parts = [
+                                    (sub.text or "").strip()
+                                    for sub in on_el
+                                    if isinstance(sub.tag, str) and _local(sub.tag) == "Part" and (sub.text or "").strip()
+                                ]
+                                alias = " ".join(parts) if parts else ((on_el.text or "").strip() or None)
+                                if alias:
+                                    other_names.append(alias)
 
             enrolment_status = (
                 (_child_text(enrol_el, "EnrolmentStatus", "EnrollmentStatus") if enrol_el is not None else None)
                 or (_child_text(enrol_hist_el, "EnrolmentStatus", "EnrollmentStatus") if enrol_hist_el is not None else None)
             )
             enrolment_date = (
-                (_child_text(enrol_el, "EnrolmentDate", "EnrollmentDate") if enrol_el is not None else None)
-                or (_child_text(enrol_hist_el, "EnrolmentDate", "EnrollmentDate") if enrol_hist_el is not None else None)
+                _extract_date_text(enrol_el, "EnrolmentDate", "EnrollmentDate")
+                or _extract_date_text(enrol_hist_el, "EnrolmentDate", "EnrollmentDate")
+            )
+            termination_date = (
+                _extract_date_text(enrol_el, "TerminationDate")
+                or _extract_date_text(enrol_hist_el, "TerminationDate")
+                or _extract_date_text(section, "TerminationDate")
+            )
+            termination_reason = (
+                (_child_text(enrol_el, "TerminationReason") if enrol_el is not None else None)
+                or (_child_text(enrol_hist_el, "TerminationReason") if enrol_hist_el is not None else None)
+                or _child_text(section, "TerminationReason")
             )
 
+            # Deceased & PersonStatusCode
+            deceased_raw = _extract_yn(section, "Deceased")
+            deceased_date = _extract_date_parts(_find_child(section, "DeceasedDate"))
+            person_status_el = _find_child(section, "PersonStatusCode")
+            person_status = (
+                (
+                    _child_text(person_status_el, "PersonStatusAsEnum")
+                    or ((person_status_el.text or "").strip() or None)
+                )
+                if person_status_el is not None
+                else _child_text(section, "PersonStatusAsEnum")
+            )
+
+            # PreferredLanguage (prefer explicit PreferredLanguage, then spoken, then official; keep secondary)
+            pref_lang_explicit = _child_text(section, "PreferredLanguage")
+            pref_lang_spoken = _child_text(section, "PreferredSpokenLanguage")
+            pref_lang_official = _child_text(section, "PreferredOfficialLanguage")
+            preferred_language = pref_lang_explicit or pref_lang_spoken or pref_lang_official
+
+            # Emergency Contact (prefer EC purpose if multiple Contact elements exist)
+            emergency_contact: dict[str, Any] | None = None
+            contacts_parsed: list[dict[str, Any]] = []
+            for ch in section:
+                if isinstance(ch.tag, str) and _local(ch.tag) == "Contact":
+                    cp_el = _find_child(ch, "ContactPurpose")
+                    purpose = (
+                        (
+                            _child_text(cp_el, "PurposeAsEnum")
+                            or ((cp_el.text or "").strip() or None)
+                        )
+                        if cp_el is not None
+                        else _child_text(ch, "PurposeAsEnum")
+                    )
+                    rel = _child_text(ch, "Relationship") or purpose
+                    cname = _extract_person_name(ch)
+                    cphones, cwork_ext = _extract_phones_from_container(ch)
+                    cemail = _child_text(ch, "Email")
+                    if any((cname, rel, cphones, cemail)):
+                        contacts_parsed.append(
+                            {
+                                "name": cname,
+                                "purpose": purpose,
+                                "relationship": rel,
+                                "phones": cphones,
+                                "work_ext": cwork_ext,
+                                "email": cemail,
+                            }
+                        )
+            for c_item in contacts_parsed:
+                if (c_item.get("purpose") or "").upper() in {"EC", "EMERGENCY", "EMERG"}:
+                    emergency_contact = c_item
+                    break
+            if emergency_contact is None and contacts_parsed:
+                emergency_contact = contacts_parsed[0]
+            additional_contacts = [c for c in contacts_parsed if c is not emergency_contact]
+
+            # PrimaryPhysician
+            pp_el = _find_child(section, "PrimaryPhysician")
+            primary_physician: dict[str, str | None] | None = None
+            if pp_el is not None:
+                pp_name = _extract_person_name(pp_el)
+                pp_ohip = _child_text(pp_el, "OHIPPhysicianId")
+                pp_cpso = _child_text(pp_el, "PrimaryPhysicianCPSO")
+                if any((pp_name, pp_ohip, pp_cpso)):
+                    primary_physician = {"name": pp_name, "ohip_id": pp_ohip, "cpso": pp_cpso}
+
+            raw_vendor_id = _child_text(section, "UniqueVendorIdSequence")
+            if raw_vendor_id:
+                if (
+                    "\x00" in raw_vendor_id
+                    or "/" in raw_vendor_id
+                    or "\\" in raw_vendor_id
+                    or ".." in raw_vendor_id
+                    or raw_vendor_id in {".", ".."}
+                ):
+                    safe_vendor_id = sanitize_path_segment(raw_vendor_id, fallback=patient_stem)
+                    chart.warnings.append(
+                        {
+                            "category": "demographics",
+                            "code": "sanitized_unsafe_patient_key",
+                            "severity": "warning",
+                            "source_path": "/PatientRecord/Demographics/UniqueVendorIdSequence",
+                            "raw_text": (
+                                f"UniqueVendorIdSequence contained unsafe path/traversal characters and was "
+                                f"normalized to '{safe_vendor_id}'."
+                            ),
+                        }
+                    )
+                else:
+                    safe_vendor_id = raw_vendor_id
+            else:
+                safe_vendor_id = patient_stem
+
             chart.demographics = {
-                "vendor_patient_id": _child_text(section, "UniqueVendorIdSequence") or patient_stem,
+                "vendor_patient_id": safe_vendor_id,
+                "chart_number": _child_text(section, "ChartNumber"),
                 "name_prefix": _extract_name_part(legal_el, "NamePrefix") or _extract_name_part(names_el, "NamePrefix"),
                 "given_name": _extract_name_part(legal_el, "FirstName") or _extract_name_part(names_el, "FirstName"),
                 "middle_name": _extract_name_part(legal_el, "MiddleName") or _extract_name_part(names_el, "MiddleName"),
                 "family_name": _extract_name_part(legal_el, "LastName") or _extract_name_part(names_el, "LastName"),
                 "name_suffix": _extract_name_part(legal_el, "NameSuffix") or _extract_name_part(names_el, "NameSuffix"),
-                "birth_date": _child_text(section, "DateOfBirth"),
+                "other_names": other_names,
+                "birth_date": _extract_date_text(section, "DateOfBirth"),
                 "gender": _child_text(section, "Gender"),
                 "health_card_number": _child_text(hc_el, "Number") if hc_el is not None else None,
                 "health_card_version": _child_text(hc_el, "Version") if hc_el is not None else None,
-                "health_card_expiry": _child_text(hc_el, "Expirydate") if hc_el is not None else None,
+                "health_card_expiry": _extract_date_text(hc_el, "Expirydate"),
                 "health_card_province": (_child_text(hc_el, "ProvinceCode") if hc_el is not None else None) or "ON",
+                "sin": _child_text(section, "SIN"),
                 "email": _child_text(section, "Email"),
                 "phones": phones,
-                "address_line": _child_text(struct_el, "Line1") if struct_el is not None else (_child_text(addr_el, "Formatted") if addr_el is not None else None),
+                "phone_work_extension": phone_work_ext,
+                "address_line": address_line,
                 "address_city": _child_text(struct_el, "City") if struct_el is not None else None,
                 "address_state": _child_text(struct_el, "CountrySubdivisionCode") if struct_el is not None else None,
                 "address_postal_code": _extract_postal_code(struct_el),
                 "enrolment_status": enrolment_status,
                 "enrolment_date": enrolment_date,
+                "termination_date": termination_date,
+                "termination_reason": termination_reason,
+                "preferred_language": preferred_language,
+                "preferred_spoken_language": pref_lang_spoken,
+                "preferred_official_language": pref_lang_official,
+                "deceased": deceased_raw,
+                "deceased_date": deceased_date,
+                "person_status": person_status,
+                "emergency_contact": emergency_contact,
+                "additional_contacts": additional_contacts,
+                "primary_physician": primary_physician,
+                "note_about_patient": _child_text(section, "NoteAboutPatient"),
             }
 
         elif sname == "AllergiesAndAdverseReactions":
+            code_el = _find_child(section, "OffendingAgentCode")
+            code_system = (
+                (_child_text(code_el, "StandardCodingSystem") if code_el is not None else None)
+                or _child_text(section, "StandardCodingSystem")
+            )
+            code_value = (
+                (
+                    _child_text(code_el, "StandardCode")
+                    or ((code_el.text or "").strip() or None)
+                )
+                if code_el is not None
+                else _child_text(section, "StandardCode")
+            )
+            code_display = (
+                (_child_text(code_el, "StandardCodeDescription") if code_el is not None else None)
+                or _child_text(section, "StandardCodeDescription")
+            )
             chart.allergies.append(
                 {
                     "source_id": _child_text(section, "AllergyID"),
                     "substance_text": _child_text(section, "OffendingAgentDescription") or "",
+                    "code_system": code_system,
+                    "code_value": code_value,
+                    "code_display": code_display,
                     "property": _child_text(section, "PropertyOfOffendingAgent"),
                     "reaction_type": _child_text(section, "ReactionType"),
                     "reaction": _child_text(section, "Reaction"),
                     "severity_code": _child_text(section, "Severity"),
                     "start_date": _extract_date_parts(_find_child(section, "StartDate")),
+                    "recorded_date": _extract_date_parts(_find_child(section, "RecordedDate")),
                     "notes": _child_text(section, "Notes"),
                 }
             )
 
         elif sname == "MedicationsAndTreatments":
+            pb_el = _find_child(section, "PrescribedBy")
             chart.medications.append(
                 {
                     "source_id": _child_text(section, "MedicationID"),
@@ -578,12 +786,19 @@ def parse_cds_patient_xml(
                     "duration": _child_text(section, "Duration"),
                     "long_term": _extract_yn(section, "LongTermMedication"),
                     "past_med": _extract_yn(section, "PastMed", "PastMedications"),
+                    "prn": _extract_yn(section, "PRN"),
+                    "treatment_type": _child_text(section, "TreatmentType"),
                     "status": _child_text(section, "Status"),
                     "start_date": _extract_date_parts(_find_child(section, "StartDate")),
                     "end_date": _extract_date_parts(_find_child(section, "EndDate")),
                     "rx_date": _extract_date_parts(_find_child(section, "PrescriptionWrittenDate")),
-                    "prescriber": _child_text(section, "PrescriberName") or _extract_person_name(_find_child(section, "PrescribedBy")),
-                    "notes": _child_text(section, "Notes", "PrescriptionInstructions"),
+                    "prescriber": _child_text(section, "PrescriberName") or _extract_person_name(pb_el),
+                    "prescriber_ohip_id": (
+                        (_child_text(pb_el, "OHIPPhysicianId") if pb_el is not None else None)
+                        or _child_text(section, "OHIPPhysicianId")
+                    ),
+                    "instructions": _child_text(section, "PrescriptionInstructions"),
+                    "notes": _child_text(section, "Notes"),
                 }
             )
 
@@ -601,6 +816,8 @@ def parse_cds_patient_xml(
                     ),
                     "status": _child_text(section, "ProblemStatus"),
                     "onset_date": _extract_date_parts(_find_child(section, "OnsetDate")),
+                    "resolution_date": _extract_date_parts(_find_child(section, "ResolutionDate")),
+                    "life_stage": _child_text(section, "LifeStage"),
                     "notes": _child_text(section, "Notes"),
                 }
             )
@@ -617,39 +834,61 @@ def parse_cds_patient_xml(
                     "code_value": _child_text(dpc, "StandardCode") if dpc is not None else None,
                     "code_display": _child_text(dpc, "StandardCodeDescription") if dpc is not None else None,
                     "event_date": _extract_date_parts(ev_el),
+                    "resolved_date": _extract_date_parts(_find_child(section, "ResolvedDate")),
                     "notes": _child_text(section, "Notes"),
                 }
             )
 
         elif sname == "FamilyHistory":
+            residuals = _extract_residual_info(section)
+            raw_desc = _child_text(section, "ProblemDiagnosisProcedureDescription") or ""
+            res_desc = residuals.pop("ProblemDiagnosisProcedureDescription", None)
+            if res_desc and (not raw_desc or "(see residual)" in raw_desc.lower() or len(res_desc) > len(raw_desc)):
+                desc = res_desc
+            else:
+                desc = raw_desc
+            notes_parts = [p for p in (_child_text(section, "Notes"), "; ".join(f"{k}: {v}" for k, v in residuals.items())) if p]
             chart.family_history.append(
                 {
                     "source_id": _child_text(section, "FamilyHistoryID"),
                     "relationship": _child_text(section, "Relationship"),
-                    "description": _child_text(section, "ProblemDiagnosisProcedureDescription") or "",
+                    "description": desc,
                     "start_date": _extract_date_parts(_find_child(section, "StartDate")),
                     "age_at_onset": _child_text(section, "AgeAtOnset"),
-                    "notes": _child_text(section, "Notes"),
+                    "life_stage": _child_text(section, "LifeStage"),
+                    "notes": " | ".join(notes_parts) or None,
                 }
             )
 
         elif sname == "RiskFactors":
+            rf_notes_parts = [p for p in (_child_text(section, "Notes"), _child_text(section, "ExposureDetails")) if p]
             chart.risk_factors.append(
                 {
                     "source_id": _child_text(section, "RiskFactorID"),
                     "risk_factor": _child_text(section, "RiskFactor") or "",
                     "start_date": _extract_date_parts(_find_child(section, "StartDate")),
-                    "notes": _child_text(section, "Notes", "ExposureDetails"),
+                    "end_date": _extract_date_parts(_find_child(section, "EndDate")),
+                    "notes": " | ".join(rf_notes_parts) or None,
                 }
             )
 
         elif sname == "Immunizations":
+            ic_el = _find_child(section, "ImmunizationCode")
+            imm_code_sys = _child_text(ic_el, "CodingSystem") if ic_el is not None else _child_text(section, "CodingSystem")
+            imm_code_val = (
+                (_child_text(ic_el, "value") or ((ic_el.text or "").strip() or None))
+                if ic_el is not None
+                else _child_text(section, "value")
+            )
             chart.immunizations.append(
                 {
                     "source_id": _child_text(section, "ImmunizationID"),
                     "vaccine_name": _child_text(section, "ImmunizationName") or "",
                     "immunization_type": _child_text(section, "ImmunizationType"),
+                    "code_system": imm_code_sys,
+                    "code_value": imm_code_val,
                     "date": _extract_date_parts(_find_child(section, "Date")),
+                    "expiration_date": _extract_date_parts(_find_child(section, "ExpirationDate")),
                     "lot_number": _child_text(section, "LotNumber"),
                     "route": _child_text(section, "Route"),
                     "site": _child_text(section, "Site"),
@@ -663,11 +902,18 @@ def parse_cds_patient_xml(
 
         elif sname == "ClinicalNotes":
             ev_el = _find_first_child(section, "EventDateTime", "DateTimeNoteCreated", "EnteredDateTime")
+            entered_el = _find_child(section, "EnteredDateTime")
+            part_prov_el = _find_child(section, "ParticipatingProviders")
             chart.clinical_notes.append(
                 {
                     "source_id": _child_text(section, "NoteID"),
                     "event_date": _extract_date_parts(ev_el),
-                    "author": _child_text(section, "AuthorName") or _extract_person_name(_find_child(section, "ParticipatingProviders")),
+                    "entered_date": _extract_date_parts(entered_el),
+                    "author": _child_text(section, "AuthorName") or _extract_person_name(part_prov_el),
+                    "author_ohip_id": (
+                        (_child_text(part_prov_el, "OHIPPhysicianId") if part_prov_el is not None else None)
+                        or _child_text(section, "OHIPPhysicianId")
+                    ),
                     "content": _child_text(section, "MyClinicalNotesContent") or "",
                     "note_type": _child_text(section, "NoteType"),
                 }
@@ -694,6 +940,13 @@ def parse_cds_patient_xml(
                 else None
             ) or _child_text(section, "AbnormalFlag")
 
+            rr_el = _find_child(section, "ReferenceRange")
+            ref_low = _child_text(section, "ReferenceRangeLow") or (_child_text(rr_el, "LowLimit") if rr_el is not None else None)
+            ref_high = _child_text(section, "ReferenceRangeHigh") or (_child_text(rr_el, "HighLimit") if rr_el is not None else None)
+            ref_text = _child_text(section, "ReferenceRangeText") or (_child_text(rr_el, "ReferenceRangeText") if rr_el is not None else None)
+            ord_el = _find_child(section, "OrderingPractitioner")
+            ordering_practitioner = _extract_person_name(ord_el) if ord_el is not None else None
+
             chart.lab_results.append(
                 {
                     "source_id": _child_text(section, "LabID"),
@@ -703,11 +956,13 @@ def parse_cds_patient_xml(
                     "loinc": _child_text(section, "LOINC", "LabTestCode"),
                     "result": result_val,
                     "unit": unit_val,
-                    "ref_low": _child_text(section, "ReferenceRangeLow"),
-                    "ref_high": _child_text(section, "ReferenceRangeHigh"),
-                    "ref_text": _child_text(section, "ReferenceRangeText"),
+                    "ref_low": ref_low,
+                    "ref_high": ref_high,
+                    "ref_text": ref_text,
                     "abnormal_flag": abnormal_flag,
                     "collection_date": _extract_date_parts(_find_child(section, "CollectionDateTime")),
+                    "result_date": _extract_date_parts(_find_child(section, "ResultDateTime")),
+                    "ordering_practitioner": ordering_practitioner,
                     "notes": _child_text(section, "Notes"),
                 }
             )
@@ -715,6 +970,8 @@ def parse_cds_patient_xml(
         elif sname == "Reports":
             content_el = _find_child(section, "Content")
             media_extracted = _find_child(content_el, "MediaExtracted") if content_el is not None else None
+            if media_extracted is None:
+                media_extracted = _find_child(section, "MediaExtracted")
             media_path = (
                 (_child_text(content_el, "MediaPath", "FilePath") if content_el is not None else None)
                 or _child_text(section, "FilePath", "MediaPath")
@@ -726,12 +983,14 @@ def parse_cds_patient_xml(
                     "report_class": _child_text(section, "Class"),
                     "sub_class": _child_text(section, "SubClass"),
                     "event_date": _extract_date_parts(_find_child(section, "EventDateTime")),
+                    "received_date": _extract_date_parts(_find_child(section, "ReceivedDateTime")),
                     "format": _child_text(section, "Format"),
                     "file_ext": _child_text(section, "FileExtensionAndVersion"),
                     "inline_ref": media_extracted.attrib.get("ref") if media_extracted is not None else None,
                     "media_path": media_path,
                     "text_content": text_content,
                     "author": _child_text(section, "SourceAuthorName"),
+                    "facility": _child_text(section, "SourceFacility"),
                     "notes": _child_text(section, "Notes"),
                 }
             )
@@ -896,19 +1155,49 @@ def parse_cds_patient_xml(
                                 "notes": notes,
                             }
                         )
+                elif cname == "SmokingStatus":
+                    val = _child_text(child, "Status") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.risk_factors.append(
+                            {
+                                "source_id": None,
+                                "risk_factor": f"Smoking status: {val}",
+                                "start_date": dt,
+                                "end_date": {"full": None, "year_month": None, "year_only": None},
+                                "notes": notes,
+                            }
+                        )
+                elif cname == "SmokingPacks":
+                    val = _child_text(child, "PerDay") or ((child.text or "").strip() or None)
+                    if val:
+                        chart.risk_factors.append(
+                            {
+                                "source_id": None,
+                                "risk_factor": f"Smoking packs/day: {val}",
+                                "start_date": dt,
+                                "end_date": {"full": None, "year_month": None, "year_only": None},
+                                "notes": notes,
+                            }
+                        )
 
         elif sname == "Appointments":
             apt_date_parts = _extract_date_parts(_find_child(section, "AppointmentDate"))
             apt_date = apt_date_parts["full"] or apt_date_parts["year_month"] or apt_date_parts["year_only"]
+            prov_el = _find_child(section, "Provider")
             chart.appointments.append(
                 {
                     "source_id": _child_text(section, "AppointmentID"),
                     "date": apt_date,
+                    "date_parts": apt_date_parts,
                     "time": _child_text(section, "AppointmentTime"),
                     "duration": _child_text(section, "Duration"),
                     "purpose": _child_text(section, "AppointmentPurpose"),
                     "status": _child_text(section, "AppointmentStatus"),
-                    "provider": _child_text(section, "ProviderName") or _extract_person_name(_find_child(section, "Provider")),
+                    "provider": _child_text(section, "ProviderName") or _extract_person_name(prov_el),
+                    "provider_ohip_id": (
+                        (_child_text(prov_el, "OHIPPhysicianId") if prov_el is not None else None)
+                        or _child_text(section, "OHIPPhysicianId")
+                    ),
                     "notes": _child_text(section, "Notes"),
                 }
             )

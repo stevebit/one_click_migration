@@ -12,7 +12,8 @@ from app import MAPPER_VERSION
 from app.core.audit import write_staging_audit
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
-    "uploaded": {"scanned", "failed"},
+    "uploaded": {"queued_dry_run", "scanned", "failed"},
+    "queued_dry_run": {"scanned", "failed"},
     "scanned": {"parsed", "failed"},
     "parsed": {"mapped", "failed"},
     "mapped": {"awaiting_signoff", "failed"},
@@ -22,10 +23,11 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "cut_over": {"accepted", "rolled_back", "failed"},
     "accepted": {"wiped", "failed"},
     "wiped": set(),
-    "rejected": {"uploaded", "scanned"},
+    "rejected": {"uploaded", "queued_dry_run", "scanned"},
     "rolled_back": {"approved", "awaiting_signoff", "rejected"},
     "failed": {
         "uploaded",
+        "queued_dry_run",
         "scanned",
         "parsed",
         "mapped",
@@ -155,6 +157,7 @@ def transition_job(
                 "manifest_json",
                 "reconciliation_json",
                 "mapper_version",
+                "enable_ai_suggestions",
             }
             for col, val in extra_updates.items():
                 if col not in allowed_cols:
@@ -190,3 +193,44 @@ def transition_job(
         },
     )
     return dict(updated)
+
+
+def queue_dry_run(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    enable_ai_suggestions: bool = False,
+    actor_id: UUID | str | None = None,
+    actor_role: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly mark a multi-file upload complete and queue the job for worker dry-run execution."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, clinic_id, status FROM public.migration_jobs WHERE id = %s FOR UPDATE", (str(job_id),))
+        job = cur.fetchone()
+        if not job:
+            raise ValueError("job_not_found")
+        cur.execute("SELECT count(*) AS cnt FROM public.migration_files WHERE job_id = %s", (str(job_id),))
+        if int(cur.fetchone()["cnt"]) == 0:
+            raise ValueError("no_files_uploaded")
+
+    updated = transition_job(
+        conn,
+        job_id=job_id,
+        to_status="queued_dry_run",
+        actor_id=actor_id,
+        actor_role=actor_role,
+        extra_updates={"enable_ai_suggestions": bool(enable_ai_suggestions)},
+    )
+    write_staging_audit(
+        conn,
+        clinic_id=updated["clinic_id"],
+        job_id=updated["id"],
+        event_type="dry_run_queued",
+        action="queue_dry_run",
+        resource_type="migration_job",
+        resource_id=str(updated["id"]),
+        actor_id=actor_id,
+        actor_role=actor_role,
+        details={"enable_ai_suggestions": bool(enable_ai_suggestions)},
+    )
+    return updated
