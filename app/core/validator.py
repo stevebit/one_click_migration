@@ -108,6 +108,7 @@ def build_reconciliation_report(
     manifest: dict[str, Any],
     orphaned_attachments: list[str],
     expected_gaps: list[str],
+    file_errors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
@@ -190,6 +191,15 @@ def build_reconciliation_report(
         "blocking_unresolved_warnings": blocking_unresolved,
         "uncoded_allergies": warning_by_code.get("uncoded_allergy", 0),
         "missing_din_active_meds": warning_by_code.get("missing_din_active_medication", 0),
+        "unknown_time_appointments": (
+            warning_by_code.get("missing_appointment_time", 0)
+            + warning_by_code.get("unparseable_appointment_time", 0)
+        ),
+        "missing_or_unrecognized_vital_units": (
+            warning_by_code.get("unrecognized_vital_unit", 0)
+            + warning_by_code.get("missing_vital_unit", 0)
+        ),
+        "file_errors": list(file_errors or []),
         "orphaned_attachments": orphaned_attachments,
         "sample_patient_ids": selected_samples,
         "sample_count": len(selected_samples),
@@ -226,7 +236,7 @@ def resolve_duplicate_patient(
     if job["status"] not in {"awaiting_signoff", "failed"}:
         raise ValueError(f"invalid_job_status_for_duplicate_resolution:{job['status']}")
 
-    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
+    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
     email_cleared = False
     skipped_records = 0
 
@@ -418,7 +428,7 @@ def accept_failed_patient(
     if job["status"] not in {"awaiting_signoff", "failed"}:
         raise ValueError(f"invalid_job_status_for_accept_failed:{job['status']}")
 
-    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
+    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
 
     with conn.cursor() as cur:
         cur.execute(

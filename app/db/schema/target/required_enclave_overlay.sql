@@ -4,6 +4,7 @@
 -- This service must not apply this file to a real enclave.
 
 ALTER TABLE public.fhir_patients
+    ALTER COLUMN sin TYPE text,
     ALTER COLUMN phone TYPE text,
     ALTER COLUMN phone_residence TYPE text,
     ALTER COLUMN phone_cell TYPE text,

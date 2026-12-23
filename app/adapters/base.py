@@ -12,7 +12,7 @@ from typing import Any
 
 from app.core.cds_parser import ParsedPatientChart
 from app.core.fhir_mapper import StagedRecord, _display_id, _parse_int, _stable_hash
-from app.core.normalizer import localize_ontario_timestamp
+from app.core.normalizer import localize_appointment_timestamp
 
 
 def parse_readme_manifest(readme_bytes: bytes | None) -> dict[str, Any]:
@@ -67,6 +67,7 @@ def parse_appointments_csv(
     source_system: str,
     patient_key_to_uuid: dict[str, str],
     source_tag: str | None = None,
+    warnings_out: list[dict[str, Any]] | None = None,
 ) -> list[StagedRecord]:
     if not csv_bytes:
         return []
@@ -87,9 +88,36 @@ def parse_appointments_csv(
         else:
             apt_id = f"csv-{idx}"
         apt_date = norm.get("date") or norm.get("appointmentdate") or ""
-        apt_time = norm.get("starttime") or norm.get("time") or "09:00"
-        start_iso = localize_ontario_timestamp(apt_date, apt_time) if apt_date else None
+        apt_time = norm.get("starttime") or norm.get("time") or ""
+        loc = localize_appointment_timestamp(apt_date, apt_time) if apt_date else None
+        start_iso = loc.start_iso if loc else None
         rec_key = f"appointment_csv:{pkey}:{apt_id}"
+        apt_fhir: dict[str, Any] = {
+            "resourceType": "Appointment",
+            "source": "supplemental_csv",
+            "provider": norm.get("provider"),
+            "sourceSystem": source_system,
+        }
+        rec_warnings: list[dict[str, Any]] = []
+        if loc and loc.time_unknown:
+            apt_fhir["timeUnknown"] = True
+            apt_fhir["timeUnknownReason"] = loc.reason
+            if loc.raw_time:
+                apt_fhir["rawAppointmentTime"] = loc.raw_time
+            warn = {
+                "category": "appointments",
+                "code": loc.reason or "missing_appointment_time",
+                "severity": "warning",
+                "source_path": f"appointments_csv[{idx}]:{rec_key}",
+                "raw_text": (
+                    f"Supplemental CSV appointment {apt_id} on {apt_date} has "
+                    f"{'missing' if loc.reason == 'missing_appointment_time' else f'unparseable ({loc.raw_time!r})'} "
+                    f"time; stored at clinic-day start (00:00 America/Toronto) with timeUnknown=true for review."
+                ),
+            }
+            rec_warnings.append(warn)
+            if warnings_out is not None:
+                warnings_out.append(warn)
         records.append(
             StagedRecord(
                 target_table="fhir_appointments",
@@ -105,13 +133,9 @@ def parse_appointments_csv(
                     "minutes_duration": _parse_int(norm.get("duration")) or 15,
                     "requires_payment": False,  # Safety override
                     "auto_assigned_doctor": False,  # Safety override
-                    "fhir_resource": {
-                        "resourceType": "Appointment",
-                        "source": "supplemental_csv",
-                        "provider": norm.get("provider"),
-                        "sourceSystem": source_system,
-                    },
+                    "fhir_resource": apt_fhir,
                 },
+                warnings=rec_warnings,
             )
         )
     return records
@@ -257,6 +281,7 @@ class EMRAdapter(ABC):
                         blob_target_path=rec.blob_target_path,
                         blob_content_type=rec.blob_content_type,
                         blob_sha256=rec.blob_sha256,
+                        warnings=rec.warnings,
                     )
                 seen_apt_keys[rec.source_record_key] = rec.source_content_hash
                 records.append(rec)

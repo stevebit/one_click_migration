@@ -87,6 +87,12 @@ If the writer omits these columns, PostgreSQL applies the live defaults.
 
 CDS severity `LT` (life-threatening) cannot be stored in `fhir_allergies.severity`. Map it to `severity = severe` and `criticality = high`, and keep the source code in `original_text` or `fhir_resource`. `MO` maps to `moderate`. `MI` maps to `mild`. `NO` stays unmapped to a severity and is flagged for review.
 
+## Clinical dates and `timestamptz` timezone convention
+
+Plain SQL `date` columns (`birth_date`, `health_card_expiry_date`, `enrollment_termination_date`, `fhir_coverage.period_start`/`period_end`, `fhir_immunizations.administered_date`/`expiration_date`) are stored as plain `YYYY-MM-DD` strings without shifting.
+
+All clinical `timestamp with time zone` (`timestamptz`) columns use the centralized `to_ontario_utc_timestamp()` helper in `app/core/normalizer.py`: date-only values are stored at `clinic_day_start_utc()` (`00:00 America/Toronto`, DST-aware, converted to UTC) so they never display one day early in Ontario; naive Ontario `FullDateTime` values preserve their time of day in `America/Toronto`; explicit offsets/`Z` are preserved unchanged. See `docs/clinical-dates-and-timezones.md`.
+
 ## Encryption fit
 
 `northstar-backend` stores encrypted values as text with the prefix `enc:v1:`.
@@ -94,6 +100,7 @@ CDS severity `LT` (life-threatening) cannot be stored in `fhir_allergies.severit
 | Column | Type | Fits `enc:v1:` ciphertext? |
 |---|---|---|
 | `fhir_patients.health_card_number` | `text` | Yes |
+| `fhir_patients.sin` | `varchar(20)` | No |
 | `fhir_patients.phone` | `varchar(50)` | No |
 | `fhir_patients.phone_residence`, `phone_cell`, `phone_work` | `varchar(50)` | No |
 | `fhir_patients.emergency_contact_phone` and related phone columns | `varchar(50)` | No |

@@ -454,9 +454,9 @@ def test_item3_and_4_accept_failed_ui_buttons_warning_pagination_and_sample_revi
     assert r_so_blocked2.status_code == 400
     assert r_so_blocked2.json()["detail"] == "unreviewed_sample_charts"
 
-    # Non-clinician viewing sample chart MUST NOT set sample_reviewed=true
+    # Non-clinician attempting to view sample chart MUST receive 403 and MUST NOT set sample_reviewed=true
     up_client, _ = _login_client("up.uiops@clinic.test")
-    assert up_client.get(f"/ui/jobs/{job['id']}/patients/{active_sample_pids[0]}").status_code == 200
+    assert up_client.get(f"/ui/jobs/{job['id']}/patients/{active_sample_pids[0]}").status_code == 403
     with staging_conn() as sconn:
         with sconn.cursor() as cur:
             cur.execute("SELECT sample_reviewed FROM public.migration_patients WHERE id = %s", (active_sample_pids[0],))
@@ -922,7 +922,7 @@ def test_item13_alembic_ready_probe_and_worker_sigterm(clean_databases, monkeypa
         timeout=30,
     )
     assert cur_res.returncode == 0, cur_res.stderr
-    assert "0003_staging_key_separation" in cur_res.stdout
+    assert "0004_per_job_staging_key_purge_verification" in cur_res.stdout
     assert "(head)" in cur_res.stdout
 
     # 2. /ready returns 200 when healthy (including real ClamAV on localhost:3310)

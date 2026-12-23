@@ -360,7 +360,7 @@ def test_fix2_cds_duplicate_patient_keys_same_stem_and_failed_xml_never_overwrit
         assert report["failed_patients"] == 1
         assert report["blocking_unresolved_warnings"] >= 2
 
-        encryptor = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id)
+        encryptor = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=job["id"])
         with sconn.cursor() as cur:
             cur.execute(
                 """
@@ -604,7 +604,7 @@ def test_fix3_multiple_files_per_role_all_processed(clean_databases, tmp_path: P
         # Both CDS ZIP parts processed
         assert report["parsed_patients"] == 2
 
-        encryptor = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id)
+        encryptor = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=job["id"])
         with sconn.cursor() as cur:
             # All 3 appointments across BOTH per-provider CSVs preserved
             cur.execute(

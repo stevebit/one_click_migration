@@ -511,13 +511,13 @@ def test_fix10_e2e_staging_key_purge_preserves_live_enclave_phi_and_warnings(
 
         with staging_conn() as sconn, enclave_conn() as econn:
             enclave_enc = FieldEncryptor.for_clinic_id(sconn, clinic_id)
-            staging_enc = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id)
-            staging_enc.assert_distinct_key(enclave_enc)
 
             job = create_job(
                 sconn, clinic_id=clinic_id, adapter_name="ps_suite", mode="initial",
                 created_by=clin.id, actor_role=clin.role,
             )
+            staging_enc = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=job["id"])
+            staging_enc.assert_distinct_key(enclave_enc)
             store_original_file(
                 sconn, job_id=job["id"], clinic_id=clinic_id, file_role="cds_zip",
                 original_filename="ksep.zip", data=zip_bytes,
@@ -599,7 +599,7 @@ def test_fix10_e2e_staging_key_purge_preserves_live_enclave_phi_and_warnings(
             monkeypatch.setenv("STAGING_FIELD_ENCRYPTION_KEY", "rotated-new-staging-key-v2-32-byt!")
             reset_settings_cache()
             reset_secret_provider_cache()
-            new_staging_enc = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id)
+            new_staging_enc = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=job["id"])
             live_enclave_enc = FieldEncryptor.for_clinic_id(sconn, clinic_id)
 
             # Old staging backup ciphertexts are permanently undecryptable with new staging key OR enclave key
@@ -670,7 +670,7 @@ def test_fix10_single_wipe_cannot_certify_backup_retention_expired(clean_databas
     assert wdata["destruction_confirmed"] is False
     assert wdata["key_purged"] is True
     assert wdata["backup_retention_expired"] is False
-    assert wdata["staging_key_scope"] == "staging:p3-wipe-sep"
+    assert wdata["staging_key_scope"] == f"staging:p3-wipe-sep:job:{job_id}"
 
     with staging_conn() as sconn:
         with sconn.cursor() as cur:
@@ -690,7 +690,7 @@ def test_fix10_single_wipe_cannot_certify_backup_retention_expired(clean_databas
             assert rec["backup_retention_expired"] is False
             assert rec["backup_retention_expired_at"] is None
             assert rec["confirmed_at"] is None
-            assert rec["staging_key_scope"] == "staging:p3-wipe-sep"
+            assert rec["staging_key_scope"] == f"staging:p3-wipe-sep:job:{job_id}"
             assert rec["verification_json"]["backup_retention_expired"] is False
             assert rec["verification_json"]["destruction_confirmed"] is False
             assert rec["verification_json"]["enclave_key_untouched"] is True
@@ -704,7 +704,7 @@ def test_fix10_single_wipe_cannot_certify_backup_retention_expired(clean_databas
             assert audit_wipe["key_purged"] is True
             assert audit_wipe["backup_retention_expired"] is False
             assert audit_wipe["destruction_confirmed"] is False
-            assert audit_wipe["staging_key_scope"] == "staging:p3-wipe-sep"
+            assert audit_wipe["staging_key_scope"] == f"staging:p3-wipe-sep:job:{job_id}"
 
     # Phase 2 without backup retention expiry MUST fail with 409 even though key_purged is already True
     r_block = client.post(

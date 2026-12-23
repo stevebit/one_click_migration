@@ -29,6 +29,7 @@ from app.core.auth import (
     AuthenticatedUser,
     _lookup_session,
     authenticate_user,
+    can_view_decrypted_phi,
     create_session,
     decode_access_token,
     enforce_clinic_scope,
@@ -94,6 +95,7 @@ app = FastAPI(
 )
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
+REDACTED_PHI_PLACEHOLDER = "[Redacted — clinical role required]"
 
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -1124,6 +1126,8 @@ def api_wipe(
         "status": dest["status"],
         "destruction_confirmed": dest["status"] == "destruction_confirmed",
         "key_purged": bool(dest["key_purged"]),
+        "key_purge_verified": bool(dest.get("key_purge_verified", False)),
+        "key_purge_error": dest.get("key_purge_error"),
         "backup_retention_expired": bool(dest.get("backup_retention_expired", False)),
         "staging_key_scope": dest.get("staging_key_scope"),
         "blobs_deleted": dest["blobs_deleted"],
@@ -1167,6 +1171,8 @@ def api_confirm_destruction(
         "status": dest["status"],
         "destruction_confirmed": dest["status"] == "destruction_confirmed",
         "key_purged": bool(dest["key_purged"]),
+        "key_purge_verified": bool(dest.get("key_purge_verified", False)),
+        "key_purge_error": dest.get("key_purge_error"),
         "backup_retention_expired": bool(dest.get("backup_retention_expired", False)),
         "staging_key_scope": dest.get("staging_key_scope"),
         "confirmed_at": str(dest["confirmed_at"]) if dest.get("confirmed_at") else None,
@@ -1259,12 +1265,13 @@ def ui_job_detail(
     sev_filter = warning_severity if warning_severity in valid_severities else None
     cat_filter = (warning_category or "").strip() or None
 
+    allow_phi = can_view_decrypted_phi(user)
+
     with staging_conn() as conn:
         job = get_job(conn, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
-        encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -1328,7 +1335,8 @@ def ui_job_detail(
 
             cur.execute(
                 f"""
-                SELECT id, clinical_category, warning_code, severity, source_path, encrypted_raw_text, resolved
+                SELECT id, patient_staging_id, clinical_category, warning_code, severity, source_path,
+                       encrypted_raw_text, resolved
                 FROM public.migration_warnings
                 WHERE {where_sql}
                 ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, created_at, id
@@ -1336,6 +1344,24 @@ def ui_job_detail(
                 """,
                 [*where_params, warning_page_size, offset],
             )
+            warning_rows = cur.fetchall()
+            cur.execute(
+                """
+                SELECT id, patient_staging_id, suggestion_type, encrypted_suggestion_json,
+                       source_page, confidence, status
+                FROM public.migration_ai_suggestions
+                WHERE job_id = %s
+                ORDER BY created_at
+                """,
+                (str(job_id),),
+            )
+            suggestion_rows = cur.fetchall()
+
+            # Never instantiate or decrypt staging PHI for non-clinical roles (and skip on wiped/empty jobs).
+            encryptor: FieldEncryptor | None = None
+            if allow_phi and (warning_rows or suggestion_rows):
+                encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
+
             warnings = [
                 {
                     "id": str(w["id"]),
@@ -1343,36 +1369,35 @@ def ui_job_detail(
                     "code": w["warning_code"],
                     "severity": w["severity"],
                     "source_path": w["source_path"],
-                    "raw_text": encryptor.decrypt_str(w["encrypted_raw_text"]),
+                    "raw_text": (
+                        encryptor.decrypt_str(w["encrypted_raw_text"])
+                        if (allow_phi and encryptor is not None)
+                        else REDACTED_PHI_PLACEHOLDER
+                    ),
                     "resolved": w["resolved"],
                     "requires_duplicate_resolution": is_duplicate_patient_warning_code(w["warning_code"]),
                 }
-                for w in cur.fetchall()
+                for w in warning_rows
             ]
-            cur.execute(
-                """
-                SELECT id, suggestion_type, encrypted_suggestion_json, source_page, confidence, status
-                FROM public.migration_ai_suggestions
-                WHERE job_id = %s
-                ORDER BY created_at
-                """,
-                (str(job_id),),
-            )
             ai_suggestions = [
                 {
                     "id": str(s["id"]),
                     "suggestion_type": s["suggestion_type"],
-                    "payload": encryptor.decrypt_json(s["encrypted_suggestion_json"]),
+                    "payload": (
+                        encryptor.decrypt_json(s["encrypted_suggestion_json"])
+                        if (allow_phi and encryptor is not None)
+                        else REDACTED_PHI_PLACEHOLDER
+                    ),
                     "source_page": s["source_page"],
                     "confidence": float(s["confidence"]),
                     "status": s["status"],
                 }
-                for s in cur.fetchall()
+                for s in suggestion_rows
             ]
 
             cur.execute(
                 """
-                SELECT id, status, key_purged, requested_at, confirmed_at
+                SELECT id, status, key_purged, key_purge_verified, key_purge_error, requested_at, confirmed_at
                 FROM public.migration_destruction_records
                 WHERE job_id = %s
                 ORDER BY requested_at DESC
@@ -1382,6 +1407,40 @@ def ui_job_detail(
             )
             dest_row = cur.fetchone()
             destruction_record = dict(dest_row) if dest_row else None
+
+        # Audit every decrypted PHI view by authorized clinical staff (strictly PHI-free audit details).
+        if allow_phi and (warning_rows or suggestion_rows):
+            patient_refs = sorted(
+                {
+                    str(row["patient_staging_id"])
+                    for row in (*warning_rows, *suggestion_rows)
+                    if row.get("patient_staging_id")
+                }
+            )
+            write_staging_audit(
+                conn,
+                clinic_id=job["clinic_id"],
+                job_id=job_id,
+                event_type="phi_viewed",
+                action="view_decrypted_phi",
+                resource_type="migration_job",
+                resource_id=str(job_id),
+                actor_id=user.id,
+                actor_role=user.role,
+                details={
+                    "view_type": "job_detail",
+                    "patient_ref": (
+                        patient_refs[0]
+                        if len(patient_refs) == 1
+                        else ("multiple" if len(patient_refs) > 1 else "job_level")
+                    ),
+                    "patient_refs": patient_refs,
+                    "decrypted_warning_count": len(warnings),
+                    "decrypted_suggestion_count": len(ai_suggestions),
+                },
+            )
+            conn.commit()
+
         quarantined_dicom_count = (
             count_quarantined_dicom_files(conn, job_id=job_id)
             if job["status"] == "accepted"
@@ -1425,6 +1484,7 @@ def ui_job_detail(
             "ai_suggestions": ai_suggestions,
             "quarantined_dicom_count": quarantined_dicom_count,
             "destruction_record": destruction_record,
+            "can_view_phi": allow_phi,
             "user": user,
             "csrf_token": user.csrf_token or "",
         },
@@ -1438,15 +1498,24 @@ def ui_sample_chart_comparison(
     request: Request,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> HTMLResponse:
-    """Side-by-side raw source CDS XML vs mapped Northstar FHIR R4 chart for clinician sign-off."""
+    """Side-by-side raw source CDS XML vs mapped Northstar FHIR R4 chart for clinician sign-off.
+
+    Strictly restricted to authorized clinical roles for the owning clinic; non-clinical roles
+    receive 403 and no PHI is decrypted. Every view writes a PHI-free audit log row.
+    """
+    if not can_view_decrypted_phi(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="clinical_role_required_for_phi",
+        )
+
     settings = get_settings()
     storage = get_storage()
     with staging_conn() as conn:
         job = get_job(conn, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
-        enforce_clinic_scope(user, job["clinic_id"])
-        encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
+        enforce_clinic_scope(user, job["clinic_id"], allow_operator=False)
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT * FROM public.migration_patients WHERE id = %s AND job_id = %s",
@@ -1456,6 +1525,8 @@ def ui_sample_chart_comparison(
             if not pat:
                 raise HTTPException(status_code=404, detail="patient_not_found")
             pat_dict = dict(pat)
+            encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"], job_id=job_id)
+            enclave_encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
             cur.execute(
                 """
                 SELECT target_table, source_record_key, encrypted_row_json
@@ -1465,14 +1536,18 @@ def ui_sample_chart_comparison(
                 """,
                 (str(job_id), str(patient_staging_id)),
             )
-            recs = [
-                {
-                    "table": r["target_table"],
-                    "key": r["source_record_key"],
-                    "row": encryptor.decrypt_json(r["encrypted_row_json"]),
-                }
-                for r in cur.fetchall()
-            ]
+            recs = []
+            for r in cur.fetchall():
+                row_obj = encryptor.decrypt_json(r["encrypted_row_json"])
+                if r["target_table"] == "fhir_patients" and isinstance(row_obj, dict):
+                    row_obj = enclave_encryptor.decrypt_patient_fields(row_obj)
+                recs.append(
+                    {
+                        "table": r["target_table"],
+                        "key": r["source_record_key"],
+                        "row": row_obj,
+                    }
+                )
             cur.execute(
                 """
                 SELECT id, clinical_category, warning_code, severity, source_path, encrypted_raw_text, resolved
@@ -1497,17 +1572,23 @@ def ui_sample_chart_comparison(
         # Mark sample chart reviewed when viewed by a clinician
         if mark_sample_chart_reviewed(conn, job_id=job_id, patient_staging_id=patient_staging_id, user=user):
             pat_dict["sample_reviewed"] = True
-        # Audit chart view (BUILD_SPEC 4.3)
+        # Audit every decrypted PHI chart view (BUILD_SPEC 4.3 — strictly PHI-free details)
         write_staging_audit(
             conn,
             clinic_id=job["clinic_id"],
             job_id=job_id,
             event_type="sample_chart_viewed",
-            action="view_sample_chart",
+            action="view_decrypted_phi",
             resource_type="migration_patient",
             resource_id=str(patient_staging_id),
             actor_id=user.id,
             actor_role=user.role,
+            details={
+                "view_type": "sample_chart",
+                "patient_ref": str(patient_staging_id),
+                "decrypted_record_count": len(recs),
+                "decrypted_warning_count": len(warnings),
+            },
         )
         conn.commit()
 

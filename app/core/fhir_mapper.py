@@ -21,11 +21,12 @@ from app.core.cds_parser import ParsedPatientChart
 from app.core.encryption import FieldEncryptor
 from app.core.normalizer import (
     is_nkda_text,
-    localize_ontario_timestamp,
+    localize_appointment_timestamp,
     normalize_allergy_severity,
     normalize_din,
     normalize_vital_to_si,
     parse_partial_date,
+    to_ontario_utc_timestamp,
 )
 from app.core.upload import (
     StorageBackend,
@@ -137,6 +138,7 @@ class StagedRecord:
     blob_target_path: str | None = None
     blob_content_type: str | None = None
     blob_sha256: str | None = None
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -178,6 +180,7 @@ def map_patient_chart(
     phones = demo.get("phones") or {}
     primary_phone = phones.get("C") or phones.get("R") or phones.get("W")
     hin_raw = demo.get("health_card_number")
+    sin_raw = (demo.get("sin") or "").strip()[:20] or None
     email_raw = (demo.get("email") or "").strip() or None  # Unique constraint: missing email -> NULL
 
     birth_date_str = demo.get("birth_date")
@@ -266,7 +269,7 @@ def map_patient_chart(
         "password_hash": None,  # Safety override: never create patient login accounts
         "active": is_active,
         "deceased_boolean": is_deceased,
-        "deceased_datetime": deceased_date.full_date.isoformat() if deceased_date and deceased_date.full_date else None,
+        "deceased_datetime": to_ontario_utc_timestamp(deceased_date),
         "name_prefix": demo.get("name_prefix"),
         "given_name": demo.get("given_name"),
         "middle_name": demo.get("middle_name"),
@@ -279,7 +282,7 @@ def map_patient_chart(
         "health_card_version": demo.get("health_card_version"),
         "health_card_expiry_date": demo.get("health_card_expiry")[:10] if demo.get("health_card_expiry") else None,
         "health_card_province": demo.get("health_card_province") or "ON",
-        "sin": (demo.get("sin") or "")[:20] or None,
+        "sin": encryptor.encrypt_str(sin_raw),
         "preferred_language": (demo.get("preferred_language") or "")[:50] or None,
         "contact_note": demo.get("note_about_patient"),
         "phone": encryptor.encrypt_str(primary_phone),
@@ -449,9 +452,9 @@ def map_patient_chart(
                     "substance_text": sub_text,
                     "original_text": sub_text,
                     "reaction_manifestation": alg.get("reaction"),
-                    "onset_datetime": sd.full_date.isoformat() if sd and sd.full_date else None,
+                    "onset_datetime": to_ontario_utc_timestamp(sd),
                     "onset_string": sd.raw_text if sd else None,
-                    "recorded_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                    "recorded_date": to_ontario_utc_timestamp(rd),
                     "needs_reconciliation": bool(is_uncoded or needs_rev),
                     "target_type": "ingredient",
                     "notes": alg.get("notes"),
@@ -591,8 +594,8 @@ def map_patient_chart(
                     "dosage_text": med.get("dosage"),
                     "dosage_route": med.get("route"),
                     "dosage_timing": med.get("frequency"),
-                    "effective_start": start_d.full_date.isoformat() if start_d and start_d.full_date else None,
-                    "effective_end": end_d.full_date.isoformat() if end_d and end_d.full_date else None,
+                    "effective_start": to_ontario_utc_timestamp(start_d),
+                    "effective_end": to_ontario_utc_timestamp(end_d),
                     "is_long_term": long_term,
                     "is_past_medication": is_past,
                     "is_prn": is_prn,
@@ -624,7 +627,7 @@ def map_patient_chart(
                         "duration": (med.get("duration") or "")[:255] or None,
                         "route": (med.get("route") or "")[:100] or None,
                         "status": med_status,
-                        "authored_on": rx_d.full_date.isoformat() if rx_d and rx_d.full_date else None,
+                        "authored_on": to_ontario_utc_timestamp(rx_d),
                         "din": din,
                         "drug_strength": med.get("strength"),
                         "quantity": _parse_float(med.get("quantity")),
@@ -683,9 +686,9 @@ def map_patient_chart(
                     "coded_display": prob.get("code_display"),
                     "code_text": prob.get("description") or "Unspecified problem",
                     "original_text": prob.get("description"),
-                    "onset_datetime": od.full_date.isoformat() if od and od.full_date else None,
+                    "onset_datetime": to_ontario_utc_timestamp(od),
                     "onset_string": od.raw_text if od else None,
-                    "resolution_date": res_d.full_date.isoformat() if res_d and res_d.full_date else None,
+                    "resolution_date": to_ontario_utc_timestamp(res_d),
                     "recorded_date": None,
                     "life_stage": (prob.get("life_stage") or "")[:50] or None,
                     "visible_to_patient": False,  # Safety override (live default is TRUE)
@@ -717,7 +720,7 @@ def map_patient_chart(
             proc_fhir: dict[str, Any] = {"resourceType": "Procedure", "sourceSystem": source_system}
             _attach_partial_date(proc_fhir, "performedDate", ed)
             if res_d:
-                proc_fhir["resolvedDate"] = res_d.full_date.isoformat() if res_d.full_date else res_d.raw_text
+                proc_fhir["resolvedDate"] = to_ontario_utc_timestamp(res_d) or res_d.raw_text
             bundle.records.append(
                 StagedRecord(
                     target_table="fhir_procedures",
@@ -734,7 +737,7 @@ def map_patient_chart(
                         "coded_display": ph.get("code_display"),
                         "code_text": ph.get("description") or "Unspecified procedure",
                         "original_text": ph.get("description"),
-                        "performed_datetime": ed.full_date.isoformat() if ed and ed.full_date else None,
+                        "performed_datetime": to_ontario_utc_timestamp(ed),
                         "performed_string": ed.raw_text if ed else None,
                         "notes": ph.get("notes"),
                         "fhir_resource": proc_fhir,
@@ -767,9 +770,9 @@ def map_patient_chart(
                         "coded_display": ph.get("code_display"),
                         "code_text": ph.get("description") or "Unspecified past health item",
                         "original_text": ph.get("description"),
-                        "onset_datetime": ed.full_date.isoformat() if ed and ed.full_date else None,
+                        "onset_datetime": to_ontario_utc_timestamp(ed),
                         "onset_string": ed.raw_text if ed else None,
-                        "resolution_date": res_d.full_date.isoformat() if res_d and res_d.full_date else None,
+                        "resolution_date": to_ontario_utc_timestamp(res_d),
                         "recorded_date": None,
                         "visible_to_patient": False,  # Safety override
                         "notes": ph.get("notes"),
@@ -794,7 +797,7 @@ def map_patient_chart(
         )
         fh_fhir: dict[str, Any] = {"resourceType": "FamilyMemberHistory", "sourceSystem": source_system}
         if sd:
-            fh_fhir["startDate"] = sd.full_date.isoformat() if sd.full_date else sd.raw_text
+            fh_fhir["startDate"] = to_ontario_utc_timestamp(sd) if sd.full_datetime else (sd.full_date.isoformat() if sd.full_date else sd.raw_text)
             _attach_partial_date(fh_fhir, "startDate", sd)
         bundle.records.append(
             StagedRecord(
@@ -837,7 +840,7 @@ def map_patient_chart(
         rf_fhir: dict[str, Any] = {"resourceType": "Observation", "sourceSystem": source_system}
         _attach_partial_date(rf_fhir, "effectiveDateTime", sd)
         if ed:
-            rf_fhir["endDate"] = ed.full_date.isoformat() if ed.full_date else ed.raw_text
+            rf_fhir["endDate"] = to_ontario_utc_timestamp(ed) or ed.raw_text
             _attach_partial_date(rf_fhir, "endDate", ed)
         bundle.records.append(
             StagedRecord(
@@ -850,7 +853,7 @@ def map_patient_chart(
                     "status": "final",
                     "category": "social-history",
                     "code_text": "Risk Factor",
-                    "effective_datetime": sd.full_date.isoformat() if sd and sd.full_date else None,
+                    "effective_datetime": to_ontario_utc_timestamp(sd),
                     "value_string": rf.get("risk_factor"),
                     "value_type": "string",
                     "notes": rf.get("notes"),
@@ -894,7 +897,7 @@ def map_patient_chart(
                     "vaccine_text": imm.get("vaccine_name"),
                     "immunization_type": imm.get("immunization_type"),
                     "administered_date": d.full_date.isoformat() if d and d.full_date else None,
-                    "administered_date_precision": d.precision if d else "day",
+                    "administered_date_precision": d.date_precision if d else "day",
                     "expiration_date": exp_d.full_date.isoformat() if exp_d and exp_d.full_date else None,
                     "status": "not-done" if (imm.get("refused") or "").upper() == "Y" else "completed",
                     "lot_number": imm.get("lot_number"),
@@ -938,8 +941,9 @@ def map_patient_chart(
         if note.get("note_type"):
             enc_fhir["sourceNoteType"] = note["note_type"]
         if entered_d:
-            enc_fhir["enteredDateTime"] = entered_d.full_date.isoformat() if entered_d.full_date else entered_d.raw_text
+            enc_fhir["enteredDateTime"] = to_ontario_utc_timestamp(entered_d) or entered_d.raw_text
         _attach_partial_date(enc_fhir, "periodStart", ed)
+        enc_ts = to_ontario_utc_timestamp(ed)
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_encounters",
@@ -955,8 +959,8 @@ def map_patient_chart(
                     "type_code": "historical-import",
                     "type_display": "Historical EMR Note",
                     "reason_code_text": note.get("content"),
-                    "period_start": ed.full_date.isoformat() if ed and ed.full_date else None,
-                    "period_end": ed.full_date.isoformat() if ed and ed.full_date else None,
+                    "period_start": enc_ts,
+                    "period_end": enc_ts,
                     "current_phase": None,
                     "physician_review_required": False,
                     "physician_review_status": "not_applicable",
@@ -993,11 +997,9 @@ def map_patient_chart(
         dr_fhir: dict[str, Any] = {"resourceType": "DiagnosticReport", "sourceSystem": source_system}
         _attach_partial_date(dr_fhir, "collectionDate", cd)
         _attach_partial_date(dr_fhir, "resultDate", rd)
-        eff_date_iso = (
-            cd.full_date.isoformat()
-            if cd and cd.full_date
-            else (rd.full_date.isoformat() if rd and rd.full_date else None)
-        )
+        cd_ts = to_ontario_utc_timestamp(cd)
+        rd_ts = to_ontario_utc_timestamp(rd)
+        eff_date_iso = cd_ts or rd_ts
         bundle.records.append(
             StagedRecord(
                 target_table="fhir_diagnostic_reports",
@@ -1017,8 +1019,8 @@ def map_patient_chart(
                     "emr_test_name": (first_lab.get("test_name") or "")[:255] or None,
                     "performing_lab_name": first_lab.get("lab_name"),
                     "ordering_practitioner_name": (first_lab.get("ordering_practitioner") or "")[:255] or None,
-                    "collection_datetime": cd.full_date.isoformat() if cd and cd.full_date else None,
-                    "issued_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                    "collection_datetime": cd_ts,
+                    "issued_date": rd_ts,
                     "effective_date": eff_date_iso,
                     "date_entered_in_emr": None,
                     "visible_to_patient": False,  # Safety invariant
@@ -1049,7 +1051,7 @@ def map_patient_chart(
             lab_obs_fhir: dict[str, Any] = {"resourceType": "Observation", "sourceSystem": source_system}
             _attach_partial_date(lab_obs_fhir, "effectiveDateTime", lcd)
             if lrd:
-                lab_obs_fhir["resultDate"] = lrd.full_date.isoformat() if lrd.full_date else lrd.raw_text
+                lab_obs_fhir["resultDate"] = to_ontario_utc_timestamp(lrd) or lrd.raw_text
             bundle.records.append(
                 StagedRecord(
                     target_table="fhir_observations",
@@ -1065,7 +1067,7 @@ def map_patient_chart(
                         "code_value": lab.get("loinc"),
                         "code_display": lab.get("test_name"),
                         "code_text": lab.get("test_name") or "Lab Test",
-                        "effective_datetime": lcd.full_date.isoformat() if lcd and lcd.full_date else None,
+                        "effective_datetime": to_ontario_utc_timestamp(lcd),
                         "value_quantity_value": num_val,
                         "value_quantity_unit": lab.get("unit"),
                         "value_string": None if num_val is not None else lab.get("result"),
@@ -1121,6 +1123,7 @@ def map_patient_chart(
                 zip_member_index,
                 patient_key,
                 source_dir=source_dir if source_dir != "." else None,
+                source_stem=Path(chart.source_file).stem,
             )
             if resolved:
                 bundle.referenced_companions.add(resolved)
@@ -1138,8 +1141,9 @@ def map_patient_chart(
                         "severity": "blocking",
                         "source_path": f"{chart.source_file}/Reports[{idx}]",
                         "raw_text": (
-                            f"Referenced companion attachment not found in patient folder or unambiguous "
-                            f"shared root (cross-patient fallback disabled): {rpt['media_path']}"
+                            f"Referenced companion attachment missing or ambiguous (not found in patient's own "
+                            f"folder or unambiguous unowned shared folder; cross-patient fallback disabled): "
+                            f"{rpt['media_path']}"
                         ),
                     }
                 )
@@ -1253,8 +1257,8 @@ def map_patient_chart(
                     "category": report_class,
                     "document_type": (rpt.get("report_class") or "migrated_report")[:100],
                     "document_subtype": report_sub,
-                    "document_date": ed.full_date.isoformat() if ed and ed.full_date else None,
-                    "receive_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                    "document_date": to_ontario_utc_timestamp(ed),
+                    "receive_date": to_ontario_utc_timestamp(rd),
                     "date_entered_in_emr": None,
                     "description": rpt.get("notes"),
                     "content_type": content_type[:100],
@@ -1377,8 +1381,8 @@ def map_patient_chart(
                         "report_sub_class": report_sub,
                         "emr_test_name": (rpt.get("sub_class") or ("PDF Lab Report" if is_lab_report else "Radiology Report"))[:255],
                         "performing_lab_name": (rpt.get("facility") or "")[:255] or None,
-                        "effective_date": ed.full_date.isoformat() if ed and ed.full_date else None,
-                        "receive_date": rd.full_date.isoformat() if rd and rd.full_date else None,
+                        "effective_date": to_ontario_utc_timestamp(ed),
+                        "receive_date": to_ontario_utc_timestamp(rd),
                         "date_entered_in_emr": None,
                         "notes": rpt.get("notes"),
                         "presented_form_url": target_blob,
@@ -1451,6 +1455,8 @@ def map_patient_chart(
                 "rawUnit": si.get("raw_unit"),
                 "sourceSystem": source_system,
             }
+            if si.get("unit_missing"):
+                vital_fhir["unitMissing"] = True
             _attach_partial_date(vital_fhir, "effectiveDateTime", md)
             bundle.records.append(
                 StagedRecord(
@@ -1466,7 +1472,7 @@ def map_patient_chart(
                         "code_value": si.get("code_value"),
                         "code_display": si.get("code_display"),
                         "code_text": si.get("code_text"),
-                        "effective_datetime": md.full_date.isoformat() if md and md.full_date else None,
+                        "effective_datetime": to_ontario_utc_timestamp(md),
                         "value_quantity_value": si.get("value_numeric"),
                         "value_quantity_unit": si.get("unit"),
                         "value_string": si.get("value_string"),
@@ -1490,7 +1496,7 @@ def map_patient_chart(
                         "element_name": (si.get("code_display") or msr.get("type") or "Measurement")[:255],
                         "value_numeric": si.get("value_numeric"),
                         "value_string": si.get("value_string") or f"{si.get('raw_value')} {si.get('raw_unit') or ''}".strip(),
-                        "entry_date": md.full_date.isoformat() if md and md.full_date else None,
+                        "entry_date": to_ontario_utc_timestamp(md),
                         "notes": cdm_notes,
                     },
                 )
@@ -1509,12 +1515,28 @@ def map_patient_chart(
             dp.get("year_month") or (apt.get("date") if apt.get("date") and len(str(apt.get("date"))) == 7 else None),
             dp.get("year_only") or (apt.get("date") if apt.get("date") and len(str(apt.get("date"))) == 4 else None),
         )
-        start_iso = None
-        if apt_d and apt_d.full_date:
-            t = apt.get("time") or "09:00"
-            start_iso = localize_ontario_timestamp(apt_d.full_date.isoformat(), t)
+        loc = localize_appointment_timestamp(apt_d, apt.get("time"))
+        start_iso = loc.start_iso
         apt_fhir: dict[str, Any] = {"resourceType": "Appointment", "source": "cds_xml", "sourceSystem": source_system}
         _attach_partial_date(apt_fhir, "startDateTime", apt_d)
+        if loc.time_unknown:
+            apt_fhir["timeUnknown"] = True
+            apt_fhir["timeUnknownReason"] = loc.reason
+            if loc.raw_time:
+                apt_fhir["rawAppointmentTime"] = loc.raw_time
+            bundle.warnings.append(
+                {
+                    "category": "appointments",
+                    "code": loc.reason or "missing_appointment_time",
+                    "severity": "warning",
+                    "source_path": f"{chart.source_file}/Appointments[{idx}]",
+                    "raw_text": (
+                        f"Appointment on {apt_d.full_date.isoformat() if apt_d and apt_d.full_date else ''} has "
+                        f"{'missing' if loc.reason == 'missing_appointment_time' else f'unparseable ({loc.raw_time!r})'} "
+                        f"time; stored at clinic-day start (00:00 America/Toronto) with timeUnknown=true for review."
+                    ),
+                }
+            )
         if apt.get("provider") or apt.get("provider_ohip_id"):
             apt_fhir["provider"] = {"name": apt.get("provider"), "ohip_id": apt.get("provider_ohip_id")}
             bundle.warnings.append(

@@ -20,7 +20,7 @@ from app.config import get_settings
 from app.core.archive import GENERATED_ARCHIVE_DISCLAIMER, generate_legacy_chart_pdf
 from app.core.attachments import resolve_companion_file, validate_attachment_bytes
 from app.core.audit import write_staging_audit
-from app.core.cds_parser import UnsafeXMLError, parse_cds_patient_xml
+from app.core.cds_parser import MultiPatientXMLError, UnsafeXMLError, parse_cds_patient_xml
 from app.core.cutover_writer import PreflightError
 from app.core.deduplicator import IntraJobPatientIndex, match_patient_in_enclave
 from app.core.encryption import FieldEncryptor
@@ -137,6 +137,42 @@ def _allocate_unique_patient_key(
     seen_key_sources[candidate.lower()] = source_file
     seen_safe_key_sources[sanitize_path_segment(candidate, fallback="patient").lower()] = source_file
     return candidate, prior
+
+
+def _remap_staged_record_patient_uuid(
+    rec: StagedRecord,
+    uuid_remap: dict[str, str],
+    *,
+    job_id: UUID | str,
+) -> None:
+    """Remap generated Bulk PDF patient UUIDs (row ID, FKs, and target blob URLs) to matched enclave IDs."""
+    if not uuid_remap:
+        return
+    old_uuid: str | None = None
+    if rec.target_table == "fhir_patients" and str(rec.row.get("id") or "") in uuid_remap:
+        old_uuid = str(rec.row["id"])
+        rec.row["id"] = uuid_remap[old_uuid]
+    for col, val in list(rec.row.items()):
+        if (col == "patient_id" or col.endswith("_patient_id")) and isinstance(val, str) and val in uuid_remap:
+            old_uuid = val
+            rec.row[col] = uuid_remap[val]
+    if old_uuid is None:
+        return
+    new_uuid = uuid_remap[old_uuid]
+    old_prefix = f"patient/{old_uuid}/"
+    new_prefix = f"patient/{new_uuid}/"
+    if rec.blob_target_path and rec.blob_target_path.startswith(old_prefix):
+        rec.blob_target_path = validate_blob_path(
+            new_prefix + rec.blob_target_path[len(old_prefix) :],
+            required_prefix=f"patient/{new_uuid}/migrated/{job_id}/",
+        )
+    for url_col in ("content_url", "presented_form_url"):
+        uval = rec.row.get(url_col)
+        if isinstance(uval, str) and uval.startswith(old_prefix):
+            rec.row[url_col] = validate_blob_path(
+                new_prefix + uval[len(old_prefix) :],
+                required_prefix=f"patient/{new_uuid}/migrated/{job_id}/",
+            )
 
 
 def _insert_staged_record(
@@ -350,7 +386,9 @@ def _run_dry_run_pipeline_locked(
         else bool(enable_ai_suggestions)
     )
     enclave_encryptor = encryptor or FieldEncryptor.for_clinic_id(staging_c, clinic_id)
-    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging_clinic_id(staging_c, clinic_id)
+    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging_clinic_id(
+        staging_c, clinic_id, job_id=job_id
+    )
     stg_encryptor.assert_distinct_key(enclave_encryptor)
     adapter = get_adapter(job["adapter_name"])
 
@@ -364,7 +402,9 @@ def _run_dry_run_pipeline_locked(
 
     consumed_roles: set[str] = set()
     patient_key_to_uuid: dict[str, str] = {}
+    patient_uuid_to_staging_id: dict[str, str] = {}
     orphaned_attachments: list[str] = []
+    file_errors: list[dict[str, Any]] = []
     readme_bytes_list: list[bytes] = []
 
     # Branch: Bulk PDF Fallback (Milestone 3) vs Standard CDS XML (Milestones 1-3)
@@ -422,6 +462,7 @@ def _run_dry_run_pipeline_locked(
         transition_job(staging_c, job_id=job_id, to_status="parsed", actor_id=actor_id, actor_role=actor_role)
 
         pat_key_to_staging_id: dict[str, str] = {}
+        uuid_remap: dict[str, str] = {}
         intra_index = IntraJobPatientIndex()
         for pm in patients_meta:
             demo = pm["demographics"]
@@ -501,6 +542,22 @@ def _run_dry_run_pipeline_locked(
                     }
                 )
 
+            # On an unambiguous exact enclave match, remap the generated patient UUID to the
+            # existing enclave patient ID so cutover links documents/FKs to the live patient
+            # instead of creating a duplicate patient row. Non-exact/fuzzy matches and intra-job
+            # duplicates keep their generated UUID and existing clinician-review behaviour.
+            effective_patient_uuid = pm["patient_uuid"]
+            if (
+                dedup.status == "exact_match"
+                and dedup.matched_enclave_patient_id
+                and intra.status == "new"
+            ):
+                matched_uuid = str(dedup.matched_enclave_patient_id)
+                if matched_uuid != effective_patient_uuid:
+                    uuid_remap[effective_patient_uuid] = matched_uuid
+                    effective_patient_uuid = matched_uuid
+                    pm["patient_uuid"] = effective_patient_uuid
+
             with staging_c.cursor() as cur:
                 cur.execute(
                     """
@@ -535,7 +592,8 @@ def _run_dry_run_pipeline_locked(
                 )
                 pid_staging = str(cur.fetchone()["id"])
             pat_key_to_staging_id[pm["source_patient_key"]] = pid_staging
-            patient_key_to_uuid[pm["source_patient_key"]] = pm["patient_uuid"]
+            patient_key_to_uuid[pm["source_patient_key"]] = effective_patient_uuid
+            patient_uuid_to_staging_id[effective_patient_uuid] = pid_staging
             intra_index.register(
                 patient_key=pm["source_patient_key"],
                 staging_id=pid_staging,
@@ -569,6 +627,7 @@ def _run_dry_run_pipeline_locked(
 
         doc_key_to_rec_id: dict[str, str] = {}
         for rec in records:
+            _remap_staged_record_patient_uuid(rec, uuid_remap, job_id=job_id)
             parts_k = rec.source_record_key.split(":")
             pkey = parts_k[1] if len(parts_k) >= 2 else None
             rec_id = _insert_staged_record(
@@ -675,6 +734,83 @@ def _run_dry_run_pipeline_locked(
                             )
                             staging_c.commit()
                             raise
+                        except MultiPatientXMLError as exc:
+                            # Single-patient XML contract: fail closed on this file without crashing the job,
+                            # surface an explicit actionable error in per-file errors, warnings, and reconciliation.
+                            raw_fallback_key = Path(member.filename).stem
+                            fallback_key, colliding_prior = _allocate_unique_patient_key(
+                                raw_fallback_key,
+                                source_file_ref,
+                                seen_key_sources,
+                                seen_safe_key_sources,
+                            )
+                            actionable_msg = (
+                                f"XML file '{source_file_ref}' contains {exc.patient_count} <PatientRecord> records, "
+                                f"but this platform requires one patient per OntarioMD CDS XML file. "
+                                f"Please export one patient per XML file from your EMR and re-upload."
+                            )
+                            with staging_c.cursor() as cur:
+                                cur.execute(
+                                    """
+                                    INSERT INTO public.migration_patients (
+                                        job_id, clinic_id, source_file, source_patient_key,
+                                        source_content_hash, parse_status, error_code
+                                    ) VALUES (%s, %s, %s, %s, %s, 'failed', %s)
+                                    RETURNING id
+                                    """,
+                                    (
+                                        str(job_id),
+                                        str(clinic_id),
+                                        source_file_ref,
+                                        fallback_key,
+                                        hashlib.sha256(raw_xml).hexdigest(),
+                                        exc.code,
+                                    ),
+                                )
+                                failed_pid = str(cur.fetchone()["id"])
+                            _insert_warning(
+                                staging_c,
+                                job_id=job_id,
+                                clinic_id=clinic_id,
+                                patient_staging_id=failed_pid,
+                                warning={
+                                    "category": "parsing",
+                                    "code": exc.code,
+                                    "severity": "warning",
+                                    "source_path": source_file_ref,
+                                    "raw_text": actionable_msg,
+                                },
+                                encryptor=stg_encryptor,
+                            )
+                            file_errors.append(
+                                {
+                                    "source_file": source_file_ref,
+                                    "error_code": exc.code,
+                                    "patient_count": exc.patient_count,
+                                    "message": actionable_msg,
+                                }
+                            )
+                            if colliding_prior is not None:
+                                _insert_warning(
+                                    staging_c,
+                                    job_id=job_id,
+                                    clinic_id=clinic_id,
+                                    patient_staging_id=failed_pid,
+                                    warning={
+                                        "category": "demographics",
+                                        "code": "duplicate_source_patient_key",
+                                        "severity": "blocking",
+                                        "source_path": source_file_ref,
+                                        "raw_text": (
+                                            f"Failed XML '{source_file_ref}' collided on patient key "
+                                            f"'{raw_fallback_key}' with earlier file '{colliding_prior}'. "
+                                            f"Assigned unique key '{fallback_key}' to prevent overwriting "
+                                            f"the earlier patient."
+                                        ),
+                                    },
+                                    encryptor=stg_encryptor,
+                                )
+                            continue
                         except Exception:
                             # BUILD_SPEC 4.2: One unreadable patient file must not stop the job;
                             # list as failed and block sign-off until resolved or explicitly accepted.
@@ -704,6 +840,13 @@ def _run_dry_run_pipeline_locked(
                                     ),
                                 )
                                 failed_pid = str(cur.fetchone()["id"])
+                            file_errors.append(
+                                {
+                                    "source_file": source_file_ref,
+                                    "error_code": "xml_parse_error",
+                                    "message": f"XML file '{source_file_ref}' could not be parsed.",
+                                }
+                            )
                             if colliding_prior is not None:
                                 _insert_warning(
                                     staging_c,
@@ -865,6 +1008,7 @@ def _run_dry_run_pipeline_locked(
                             zip_member_index,
                             patient_id=base_patient_key,
                             source_dir=member_dir_opt,
+                            source_stem=Path(member.filename).stem,
                         )
                         if clinic_pdf_member and clinic_pdf_member in referenced_companions:
                             # Never share a single clinic chart PDF across two colliding patients
@@ -977,6 +1121,7 @@ def _run_dry_run_pipeline_locked(
                                 ),
                             )
                             patient_staging_id = str(cur.fetchone()["id"])
+                        patient_uuid_to_staging_id[bundle.patient_uuid] = patient_staging_id
 
                         intra_index.register(
                             patient_key=bundle.patient_key,
@@ -1198,14 +1343,24 @@ def _run_dry_run_pipeline_locked(
         patient_key_to_uuid=patient_key_to_uuid,
     )
     for rec in supp_records:
+        pat_stg_id = patient_uuid_to_staging_id.get(str(rec.row.get("patient_id") or ""))
         _insert_staged_record(
             staging_c,
             job_id=job_id,
             clinic_id=clinic_id,
-            patient_staging_id=None,
+            patient_staging_id=pat_stg_id,
             rec=rec,
             encryptor=stg_encryptor,
         )
+        for w in rec.warnings:
+            _insert_warning(
+                staging_c,
+                job_id=job_id,
+                clinic_id=clinic_id,
+                patient_staging_id=pat_stg_id,
+                warning=w,
+                encryptor=stg_encryptor,
+            )
 
     # Stage 4: Reconciliation & Sample Selection -> awaiting_signoff
     report = build_reconciliation_report(
@@ -1214,6 +1369,7 @@ def _run_dry_run_pipeline_locked(
         manifest=manifest,
         orphaned_attachments=orphaned_attachments,
         expected_gaps=adapter.expected_scope_gaps(),
+        file_errors=file_errors,
     )
     transition_job(
         staging_c,

@@ -16,6 +16,19 @@ from app.config import get_settings
 
 ENC_PREFIX = "enc:v1:"
 
+# Canonical list of fhir_patients columns encrypted at rest with the clinic enclave key.
+ENCRYPTED_PATIENT_FIELDS: tuple[str, ...] = (
+    "health_card_number",
+    "sin",
+    "phone",
+    "phone_cell",
+    "phone_residence",
+    "phone_work",
+    "emergency_contact_phone",
+    "emergency_contact_cell",
+    "emergency_contact_work",
+)
+
 
 def _derive_32_byte_key(raw_key: str) -> bytes:
     """Accept base64-encoded 32-byte key or derive 32 bytes deterministically via SHA-256."""
@@ -43,6 +56,7 @@ class FieldEncryptor:
         blind_key_material: str | None = None,
         *,
         key_scope: str = "enclave",
+        job_id: str | None = None,
     ) -> None:
         if key_material is None or blind_key_material is None:
             from app.core.secrets import get_secret_provider
@@ -55,6 +69,7 @@ class FieldEncryptor:
         self._blind_key = _derive_32_byte_key(blind_key_material)
         self._aesgcm = AESGCM(self._key)
         self.key_scope = key_scope
+        self.job_id = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
 
     @property
     def key_fingerprint(self) -> str:
@@ -110,15 +125,27 @@ class FieldEncryptor:
         cls,
         clinic_slug: str | None = None,
         *,
-        job_id: str | None = None,
+        job_id: Any = None,
         secret_provider=None,
     ) -> "FieldEncryptor":
-        """Build a staging-scoped FieldEncryptor strictly separate from the live enclave clinic key."""
+        """Build a staging-scoped FieldEncryptor strictly separate from the live enclave clinic key.
+
+        Pass job_id for per-job key isolation so Stage 6 key purge for Job A never breaks
+        concurrent or other jobs for the same clinic.
+        """
         from app.core.secrets import get_secret_provider
 
+        job_id_str = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
         provider = secret_provider or get_secret_provider()
-        enc_key, blind_key = provider.get_staging_encryption_keys(clinic_slug=clinic_slug, job_id=job_id)
-        return cls(key_material=enc_key, blind_key_material=blind_key, key_scope="staging")
+        enc_key, blind_key = provider.get_staging_encryption_keys(
+            clinic_slug=clinic_slug, job_id=job_id_str
+        )
+        return cls(
+            key_material=enc_key,
+            blind_key_material=blind_key,
+            key_scope="staging",
+            job_id=job_id_str,
+        )
 
     @classmethod
     def for_staging_clinic_id(
@@ -126,12 +153,28 @@ class FieldEncryptor:
         conn,
         clinic_id,
         *,
-        job_id: str | None = None,
+        job_id: Any = None,
         secret_provider=None,
     ) -> "FieldEncryptor":
         """Resolve clinic_slug from migration_clinics and build a staging-scoped FieldEncryptor."""
         clinic_slug = cls._resolve_clinic_slug(conn, clinic_id)
         return cls.for_staging(clinic_slug=clinic_slug, job_id=job_id, secret_provider=secret_provider)
+
+    @classmethod
+    def for_staging_job(
+        cls,
+        conn,
+        clinic_id,
+        job_id: Any,
+        *,
+        secret_provider=None,
+    ) -> "FieldEncryptor":
+        """Build a strictly per-job staging FieldEncryptor; fails closed if job_id is missing."""
+        if job_id is None or not str(job_id).strip():
+            raise ValueError("job_id_required_for_staging_key")
+        return cls.for_staging_clinic_id(
+            conn, clinic_id, job_id=str(job_id).strip(), secret_provider=secret_provider
+        )
 
     def encrypt_str(self, plaintext: str | None) -> str | None:
         if plaintext is None:
@@ -163,6 +206,15 @@ class FieldEncryptor:
         raw = self.decrypt_str(ciphertext)
         assert raw is not None
         return json.loads(raw)
+
+    def decrypt_patient_fields(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Return a shallow copy of a fhir_patients row with encrypted PHI fields decrypted (including SIN)."""
+        out = dict(row)
+        for field_name in ENCRYPTED_PATIENT_FIELDS:
+            val = out.get(field_name)
+            if isinstance(val, str) and val.startswith(ENC_PREFIX):
+                out[field_name] = self.decrypt_str(val)
+        return out
 
     def health_card_blind_index(self, hin: str | None) -> str | None:
         """Normalize Ontario HIN to digits only and compute HMAC-SHA256 hex digest."""

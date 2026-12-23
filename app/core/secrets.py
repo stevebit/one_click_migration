@@ -7,10 +7,12 @@ import hashlib
 import hmac
 import os
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from functools import lru_cache
 from typing import Any, Protocol
+from uuid import UUID
 
 from app.config import get_settings
 
@@ -35,6 +37,36 @@ def _sanitize_slug_for_env(slug: str) -> str:
     return re.sub(r"[^A-Z0-9_]+", "_", slug.strip().upper()).strip("_")
 
 
+def staging_key_scope_name(clinic_slug: str | None, *, job_id: UUID | str | None = None) -> str:
+    """Return canonical non-sensitive staging key scope label (per-job when job_id is set)."""
+    slug = (clinic_slug or "default").strip() or "default"
+    if job_id is not None and str(job_id).strip():
+        return f"staging:{slug}:job:{str(job_id).strip()}"
+    return f"staging:{slug}"
+
+
+def staging_secret_names(job_id: UUID | str | None = None) -> tuple[str, str]:
+    """Return logical (field_encryption_key, blind_index_key) secret names, scoped per job when job_id is set."""
+    if job_id is not None and str(job_id).strip():
+        job_kv = _sanitize_slug_for_kv(str(job_id))
+        if not job_kv:
+            raise SecretProviderError("invalid_job_id_for_staging_key")
+        return (
+            f"staging-job-{job_kv}-field-encryption-key",
+            f"staging-job-{job_kv}-blind-index-key",
+        )
+    return ("staging-field-encryption-key", "staging-blind-index-key")
+
+
+def _is_secret_not_found_error(exc: Exception) -> bool:
+    """Return True only when an exception unambiguously confirms a Key Vault secret does not exist."""
+    if isinstance(exc, KeyError):
+        return True
+    if getattr(exc, "status_code", None) == 404:
+        return True
+    return type(exc).__name__ in {"ResourceNotFoundError", "SecretNotFoundError"}
+
+
 def _derive_domain_separated_key(base_key: str, *, domain: str, scope: str | None = None) -> str:
     """Derive a deterministic 32-byte base64 key cryptographically separate from base_key."""
     seed = hashlib.sha256(base_key.encode("utf-8")).digest()
@@ -44,7 +76,7 @@ def _derive_domain_separated_key(base_key: str, *, domain: str, scope: str | Non
 
 
 class KeyVaultSecretProvider(ABC):
-    """Abstract secret provider supporting clinic-scoped Key Vault secrets."""
+    """Abstract secret provider supporting clinic-scoped enclave keys and per-job staging keys."""
 
     @abstractmethod
     def get_secret(self, name: str, *, clinic_slug: str | None = None) -> str:
@@ -57,27 +89,48 @@ class KeyVaultSecretProvider(ABC):
         return enc, blind
 
     def get_staging_encryption_keys(
-        self, clinic_slug: str | None = None, *, job_id: str | None = None
+        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
     ) -> tuple[str, str]:
         """Return staging-scoped (staging_field_encryption_key, staging_blind_index_key).
 
-        Strictly separate from the clinic's live enclave key so Stage 6 cryptographic erasure of
-        the staging key never affects live enclave data.
+        When job_id is supplied, resolves a dedicated per-job staging key so purging one job's
+        key in Stage 6 never impacts concurrent or other jobs for the same clinic, and never
+        touches live enclave clinic keys.
         """
-        enc = self.get_secret("staging-field-encryption-key", clinic_slug=clinic_slug)
+        enc_name, blind_name = staging_secret_names(job_id)
+        enc = self.get_secret(enc_name, clinic_slug=clinic_slug)
         try:
-            blind = self.get_secret("staging-blind-index-key", clinic_slug=clinic_slug)
+            blind = self.get_secret(blind_name, clinic_slug=clinic_slug)
         except SecretProviderError:
-            blind = _derive_domain_separated_key(enc, domain="staging-blind:v1", scope=clinic_slug)
-        if job_id:
-            # Optional job-level subkey derivation when explicitly requested
-            enc = _derive_domain_separated_key(enc, domain="staging-job-enc:v1", scope=f"{clinic_slug or 'default'}:{job_id}")
+            scope = f"{clinic_slug or 'default'}:{job_id}" if job_id else clinic_slug
+            domain = "staging-job-blind:v1" if job_id else "staging-blind:v1"
+            blind = _derive_domain_separated_key(enc, domain=domain, scope=scope)
         return enc, blind
 
-    def invalidate_staging_keys(self, clinic_slug: str | None = None) -> None:
-        """Invalidate cached staging-scoped keys only, leaving enclave clinic keys untouched."""
-        self.invalidate("staging-field-encryption-key", clinic_slug=clinic_slug)
-        self.invalidate("staging-blind-index-key", clinic_slug=clinic_slug)
+    def invalidate_staging_keys(
+        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
+    ) -> None:
+        """Invalidate cached staging-scoped keys only, leaving enclave and other job keys untouched."""
+        enc_name, blind_name = staging_secret_names(job_id)
+        self.invalidate(enc_name, clinic_slug=clinic_slug)
+        self.invalidate(blind_name, clinic_slug=clinic_slug)
+
+    def delete_and_purge_staging_key(
+        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
+    ) -> dict[str, Any]:
+        """Request deletion and permanent purge of a per-job staging key. Must be overridden."""
+        raise SecretProviderError("staging_key_purge_not_supported")
+
+    def verify_staging_key_purged(
+        self,
+        clinic_slug: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        max_attempts: int = 5,
+        poll_interval_seconds: float = 0.05,
+    ) -> tuple[bool, str | None]:
+        """Poll/confirm that a per-job staging key is completely gone (not active or soft-deleted)."""
+        return (False, "staging_key_purge_verification_not_supported")
 
     def get_auth_secret_key(self) -> str:
         return self.get_secret("auth-secret-key")
@@ -99,7 +152,9 @@ class KeyVaultSecretProvider(ABC):
 class LocalEnvSecretProvider(KeyVaultSecretProvider):
     """Local development secret provider backed by environment / Settings.
 
-    Strictly forbidden outside APP_ENV=local (fail-closed).
+    Strictly forbidden outside APP_ENV=local (fail-closed). Manages per-job staging keys
+    in-memory so purging Job A's staging key renders Job A permanently undecryptable
+    while leaving Job B (same clinic) and live enclave keys completely intact.
     """
 
     def __init__(self) -> None:
@@ -107,6 +162,13 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
         if settings.app_env != "local":
             raise SecretProviderError("LocalEnvSecretProvider is forbidden outside APP_ENV=local.")
         self._settings = settings
+        self._lock = threading.Lock()
+        self._active_job_keys: dict[tuple[str, str], tuple[str, str]] = {}
+        self._purged_job_keys: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _job_cache_id(clinic_slug: str | None, job_id: UUID | str) -> tuple[str, str]:
+        return ((clinic_slug or "default").strip().lower(), str(job_id).strip().lower())
 
     def get_secret(self, name: str, *, clinic_slug: str | None = None) -> str:
         settings = get_settings()
@@ -140,16 +202,27 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
         return val
 
     def get_staging_encryption_keys(
-        self, clinic_slug: str | None = None, *, job_id: str | None = None
+        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
     ) -> tuple[str, str]:
         """Return a local staging-scoped key pair guaranteed distinct from the enclave clinic key.
 
-        Uses STAGING_FIELD_ENCRYPTION_KEY / CLINIC_<SLUG>_STAGING_FIELD_ENCRYPTION_KEY when set,
-        otherwise derives a domain-separated local staging key so local dev works out of the box.
+        When job_id is set, returns a per-job key pair tracked independently from all other
+        jobs in the same clinic. Once purged via delete_and_purge_staging_key(), any further
+        lookup for that job_id fails closed with SecretProviderError.
         """
         settings = get_settings()
         if settings.app_env != "local":
             raise SecretProviderError("LocalEnvSecretProvider is forbidden outside APP_ENV=local.")
+
+        job_id_str = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
+        if job_id_str:
+            cache_id = self._job_cache_id(clinic_slug, job_id_str)
+            with self._lock:
+                if cache_id in self._purged_job_keys:
+                    raise SecretProviderError(f"staging_job_key_purged:{cache_id[0]}:{cache_id[1]}")
+                cached = self._active_job_keys.get(cache_id)
+                if cached is not None:
+                    return cached
 
         enclave_enc, enclave_blind = self.get_clinic_encryption_keys(clinic_slug=clinic_slug)
         try:
@@ -170,11 +243,89 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
         if staging_blind.strip() == enclave_blind.strip():
             raise SecretProviderError("staging_and_enclave_blind_keys_must_be_distinct")
 
-        if job_id:
-            staging_enc = _derive_domain_separated_key(
-                staging_enc, domain="staging-job-enc:v1", scope=f"{clinic_slug or 'default'}:{job_id}"
-            )
+        if job_id_str:
+            enc_name, blind_name = staging_secret_names(job_id_str)
+            try:
+                job_enc = self.get_secret(enc_name, clinic_slug=clinic_slug)
+            except SecretProviderError:
+                job_enc = _derive_domain_separated_key(
+                    staging_enc,
+                    domain="staging-job-enc:v1",
+                    scope=f"{clinic_slug or 'default'}:{job_id_str}",
+                )
+            try:
+                job_blind = self.get_secret(blind_name, clinic_slug=clinic_slug)
+            except SecretProviderError:
+                job_blind = _derive_domain_separated_key(
+                    staging_blind,
+                    domain="staging-job-blind:v1",
+                    scope=f"{clinic_slug or 'default'}:{job_id_str}",
+                )
+            if job_enc.strip() == enclave_enc.strip():
+                raise SecretProviderError("staging_and_enclave_encryption_keys_must_be_distinct")
+            if job_blind.strip() == enclave_blind.strip():
+                raise SecretProviderError("staging_and_enclave_blind_keys_must_be_distinct")
+            cache_id = self._job_cache_id(clinic_slug, job_id_str)
+            with self._lock:
+                if cache_id in self._purged_job_keys:
+                    raise SecretProviderError(f"staging_job_key_purged:{cache_id[0]}:{cache_id[1]}")
+                self._active_job_keys[cache_id] = (job_enc, job_blind)
+            return job_enc, job_blind
+
         return staging_enc, staging_blind
+
+    def invalidate_staging_keys(
+        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
+    ) -> None:
+        if job_id is not None and str(job_id).strip():
+            cache_id = self._job_cache_id(clinic_slug, job_id)
+            with self._lock:
+                self._active_job_keys.pop(cache_id, None)
+
+    def delete_and_purge_staging_key(
+        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
+    ) -> dict[str, Any]:
+        """Permanently purge a single job's local staging key without affecting any other job."""
+        if job_id is None or not str(job_id).strip():
+            raise SecretProviderError("job_id_required_for_staging_key_purge")
+        job_id_str = str(job_id).strip()
+        cache_id = self._job_cache_id(clinic_slug, job_id_str)
+        with self._lock:
+            self._active_job_keys.pop(cache_id, None)
+            self._purged_job_keys.add(cache_id)
+        enc_name, blind_name = staging_secret_names(job_id_str)
+        return {
+            "requested": True,
+            "backend": "local_env",
+            "secret_names": [enc_name, blind_name],
+        }
+
+    def verify_staging_key_purged(
+        self,
+        clinic_slug: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        max_attempts: int = 5,
+        poll_interval_seconds: float = 0.05,
+    ) -> tuple[bool, str | None]:
+        """Confirm that the local per-job staging key is purged and no longer retrievable."""
+        if job_id is None or not str(job_id).strip():
+            return (False, "job_id_required_for_staging_key_purge")
+        job_id_str = str(job_id).strip()
+        cache_id = self._job_cache_id(clinic_slug, job_id_str)
+        attempts = max(1, int(max_attempts))
+        for attempt in range(attempts):
+            with self._lock:
+                marked_purged = cache_id in self._purged_job_keys and cache_id not in self._active_job_keys
+            if marked_purged:
+                try:
+                    self.get_staging_encryption_keys(clinic_slug=clinic_slug, job_id=job_id_str)
+                    return (False, "staging_key_still_accessible")
+                except SecretProviderError:
+                    return (True, None)
+            if attempt < attempts - 1 and poll_interval_seconds > 0:
+                time.sleep(poll_interval_seconds)
+        return (False, "staging_key_not_purged")
 
 
 DEFAULT_PLATFORM_VAULT_SLUG = "platform"
@@ -316,6 +467,113 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
             return
         vault_url, secret_name = self._resolve_vault_and_secret_name(name, clinic_slug)
         self._cache.pop((vault_url, secret_name), None)
+
+    def delete_and_purge_staging_key(
+        self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None
+    ) -> dict[str, Any]:
+        """Request soft-delete + permanent purge of a per-job staging key in Azure Key Vault.
+
+        Strictly targets only the job-scoped secret names so concurrent or other jobs for
+        the same clinic and live enclave clinic keys are never impacted.
+        """
+        if job_id is None or not str(job_id).strip():
+            raise SecretProviderError("job_id_required_for_staging_key_purge")
+        job_id_str = str(job_id).strip()
+        enc_name, blind_name = staging_secret_names(job_id_str)
+        self.invalidate_staging_keys(clinic_slug=clinic_slug, job_id=job_id_str)
+
+        purged_secret_names: list[str] = []
+        for logical_name in (enc_name, blind_name):
+            vault_url, secret_name = self._resolve_vault_and_secret_name(logical_name, clinic_slug)
+            client = self._get_client(vault_url)
+
+            begin_delete = getattr(client, "begin_delete_secret", None)
+            if not callable(begin_delete):
+                raise SecretProviderError("key_vault_client_missing_begin_delete_secret")
+            try:
+                poller = begin_delete(secret_name)
+                if hasattr(poller, "wait") and callable(poller.wait):
+                    poller.wait()
+                elif hasattr(poller, "result") and callable(poller.result):
+                    poller.result()
+            except Exception as exc:
+                if not _is_secret_not_found_error(exc):
+                    raise SecretProviderError(
+                        f"key_vault_delete_failed:{type(exc).__name__}"
+                    ) from exc
+
+            purge_fn = getattr(client, "purge_deleted_secret", None)
+            if not callable(purge_fn):
+                raise SecretProviderError("key_vault_client_missing_purge_deleted_secret")
+            try:
+                purge_fn(secret_name)
+            except Exception as exc:
+                if not _is_secret_not_found_error(exc):
+                    raise SecretProviderError(
+                        f"key_vault_purge_failed:{type(exc).__name__}"
+                    ) from exc
+            purged_secret_names.append(secret_name)
+
+        return {
+            "requested": True,
+            "backend": "azure_key_vault",
+            "secret_names": purged_secret_names,
+        }
+
+    def verify_staging_key_purged(
+        self,
+        clinic_slug: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        max_attempts: int = 5,
+        poll_interval_seconds: float = 0.05,
+    ) -> tuple[bool, str | None]:
+        """Poll Azure Key Vault to verify the per-job staging key is neither active nor soft-deleted.
+
+        Fails closed on any non-404 error or if the secret remains retrievable/recoverable after
+        all polling attempts.
+        """
+        if job_id is None or not str(job_id).strip():
+            return (False, "job_id_required_for_staging_key_purge")
+        job_id_str = str(job_id).strip()
+        enc_name, blind_name = staging_secret_names(job_id_str)
+        self.invalidate_staging_keys(clinic_slug=clinic_slug, job_id=job_id_str)
+
+        attempts = max(1, int(max_attempts))
+        last_reason: str | None = None
+        for attempt in range(attempts):
+            pending_reason: str | None = None
+            for logical_name in (enc_name, blind_name):
+                vault_url, secret_name = self._resolve_vault_and_secret_name(logical_name, clinic_slug)
+                client = self._get_client(vault_url)
+
+                # 1. Confirm secret is no longer active
+                try:
+                    client.get_secret(secret_name)
+                    pending_reason = "key_still_active"
+                    break
+                except Exception as exc:
+                    if not _is_secret_not_found_error(exc):
+                        return (False, f"key_purge_verification_error:{type(exc).__name__}")
+
+                # 2. Confirm secret is no longer recoverable in soft-delete state
+                get_deleted = getattr(client, "get_deleted_secret", None)
+                if callable(get_deleted):
+                    try:
+                        get_deleted(secret_name)
+                        pending_reason = "key_still_recoverable_in_soft_delete"
+                        break
+                    except Exception as exc:
+                        if not _is_secret_not_found_error(exc):
+                            return (False, f"key_purge_verification_error:{type(exc).__name__}")
+
+            if pending_reason is None:
+                return (True, None)
+            last_reason = pending_reason
+            if attempt < attempts - 1 and poll_interval_seconds > 0:
+                time.sleep(poll_interval_seconds)
+
+        return (False, last_reason or "key_purge_unverified")
 
 
 @lru_cache(maxsize=1)

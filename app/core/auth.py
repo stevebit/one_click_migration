@@ -26,6 +26,8 @@ from app.core.secrets import get_secret_provider
 from app.db.session import staging_conn
 
 VALID_ROLES = frozenset({"clinic_uploader", "clinic_clinician", "northstar_operator"})
+# Roles authorized to view decrypted patient PHI in validation UIs (non-clinical roles receive masked/403).
+PHI_VIEW_ROLES = frozenset({"clinic_clinician"})
 STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 SESSION_COOKIE_NAME = "migration_session"
 CSRF_COOKIE_NAME = "migration_csrf"
@@ -541,6 +543,11 @@ def enforce_clinic_scope(user: AuthenticatedUser, clinic_id: UUID | str, *, allo
         return
     if user.clinic_id is None or user.clinic_id != target:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="cross_clinic_forbidden")
+
+
+def can_view_decrypted_phi(user: AuthenticatedUser) -> bool:
+    """Return True only for clinical roles authorized to view decrypted patient PHI."""
+    return user.role in PHI_VIEW_ROLES
 
 
 def enforce_clinician_signoff_authority(user: AuthenticatedUser, clinic_id: UUID | str) -> None:

@@ -30,6 +30,41 @@ class UnsafeXMLError(ValueError):
         self.code = code
 
 
+class MultiPatientXMLError(ValueError):
+    """Raised when a CDS XML file contains more than one <PatientRecord> element.
+
+    OntarioMD CDS exports are single-patient-per-file; parsing only the first patient
+    would silently drop patients 2+ and risk cross-patient media attribution.
+    """
+
+    code = "multi_patient_xml_not_supported"
+
+    def __init__(self, *, source_file: str, patient_count: int) -> None:
+        self.source_file = source_file
+        self.patient_count = patient_count
+        self.message = (
+            f"XML file '{source_file}' contains {patient_count} <PatientRecord> records, "
+            f"but this platform requires one patient per OntarioMD CDS XML file. "
+            f"Please export one patient per XML file from your EMR and re-upload."
+        )
+        super().__init__(self.message)
+
+
+def _cleanup_extracted_media(
+    storage: StorageBackend,
+    extracted_media: dict[str, ExtractedMedia],
+) -> None:
+    """Remove any staging blobs pre-extracted from an XML file that failed parsing."""
+    if not extracted_media:
+        return
+    container = get_settings().staging_container
+    for em in extracted_media.values():
+        try:
+            storage.delete_blob(container, em.staging_path)
+        except Exception:
+            pass
+
+
 def _local(tag: str) -> str:
     if "}" in tag:
         return tag.split("}", 1)[1]
@@ -415,7 +450,22 @@ def parse_cds_patient_xml(
     try:
         root = etree.fromstring(working_xml, parser=parser)
     except etree.XMLSyntaxError as exc:
+        _cleanup_extracted_media(storage, extracted_media)
         raise ValueError("xml_syntax_error") from exc
+
+    # Fail closed on multi-patient XML files BEFORE any section or media mapping so
+    # patients 2+ are never silently dropped and inline <Media> can never attach across patients.
+    all_patient_records = [
+        el for el in root.iter() if isinstance(el.tag, str) and _local(el.tag) == "PatientRecord"
+    ]
+    if len(all_patient_records) > 1:
+        _cleanup_extracted_media(storage, extracted_media)
+        raise MultiPatientXMLError(source_file=source_file, patient_count=len(all_patient_records))
+
+    pr = _find_child(root, "PatientRecord")
+    if pr is None:
+        _cleanup_extracted_media(storage, extracted_media)
+        raise ValueError("missing_patient_record_element")
 
     cds_version = root.attrib.get("version", "5.2")
     warnings.extend(_soft_validate_xsd(working_xml, cds_version))
@@ -450,10 +500,6 @@ def parse_cds_patient_xml(
                     "raw_text": f"{attr_k}={attr_v}",
                 }
             )
-
-    pr = _find_child(root, "PatientRecord")
-    if pr is None:
-        raise ValueError("missing_patient_record_element")
 
     total_items += 1 + len(pr.attrib)
     structural_items += 1 + len(pr.attrib)
@@ -1022,7 +1068,9 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "WT",
                                 "value": val,
-                                "unit": _child_text(child, "WeightUnit") or "kg",
+                                # Do NOT silently assume 'kg' when <WeightUnit> is missing;
+                                # normalize_vital_to_si will preserve the raw value and emit a warning.
+                                "unit": _child_text(child, "WeightUnit"),
                                 "date": dt,
                                 "notes": notes,
                             }
@@ -1035,7 +1083,8 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "HT",
                                 "value": val,
-                                "unit": _child_text(child, "HeightUnit") or "cm",
+                                # Do NOT silently assume 'cm' when <HeightUnit> is missing.
+                                "unit": _child_text(child, "HeightUnit"),
                                 "date": dt,
                                 "notes": notes,
                             }
@@ -1085,7 +1134,8 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "WAIST",
                                 "value": val,
-                                "unit": _child_text(child, "WaistCircumferenceUnit") or "cm",
+                                # Do NOT silently assume 'cm' when <WaistCircumferenceUnit> is missing.
+                                "unit": _child_text(child, "WaistCircumferenceUnit"),
                                 "date": dt,
                                 "notes": notes,
                             }
@@ -1111,7 +1161,8 @@ def parse_cds_patient_xml(
                                 "source_id": None,
                                 "type": "TEMP",
                                 "value": val,
-                                "unit": _child_text(child, "TemperatureUnit") or "C",
+                                # Do NOT silently assume 'C' when <TemperatureUnit> is missing.
+                                "unit": _child_text(child, "TemperatureUnit"),
                                 "date": dt,
                                 "notes": notes,
                             }

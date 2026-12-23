@@ -153,7 +153,11 @@
         </td>
         <td>{{ p.archive_source or "—" }}</td>
         <td class="row-actions">
-          <a class="btn btn-secondary" style="padding:4px 8px;" href="/ui/jobs/{{ job.id }}/patients/{{ p.id }}">Side-by-side review</a>
+          {% if can_view_phi %}
+            <a class="btn btn-secondary" style="padding:4px 8px;" href="/ui/jobs/{{ job.id }}/patients/{{ p.id }}">Side-by-side review</a>
+          {% else %}
+            <span class="badge">Clinical Role Required</span>
+          {% endif %}
           {% if user.role == 'clinic_clinician' and job.status in ['awaiting_signoff', 'failed'] %}
             {% if p.has_unresolved_duplicate or (p.dedup_status in ['exact_match', 'probable_match', 'conflict'] and not p.is_skipped and p.parse_status == 'parsed') %}
               <button class="btn btn-danger" style="padding:4px 8px;" onclick="resolveDuplicate('{{ p.id }}', 'skip_duplicate')">Skip Duplicate</button>
@@ -197,6 +201,9 @@
       {% endif %}
     </form>
   </div>
+  {% if not can_view_phi %}
+  <p style="font-size:12px; color:#64748b; margin-top:0;">Raw clinical warning text is redacted for non-clinical roles; only an authorized clinic clinician may view decrypted PHI.</p>
+  {% endif %}
   {% if warnings %}
   <table>
     <thead><tr><th>Category</th><th>Code</th><th>Severity</th><th>Preserved Raw Text</th><th>Status</th></tr></thead>

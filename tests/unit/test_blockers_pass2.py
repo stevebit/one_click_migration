@@ -366,7 +366,7 @@ def test_fix4_plain_resolve_blocks_all_duplicate_codes_and_non_signoff_statuses(
     job, _ = _stage_and_dry_run(clinic_id=clinic_id, user=clinician, zip_bytes=zbytes, tmp_path=tmp_path)
     job_id = str(job["id"])
 
-    stg_enc = FieldEncryptor.for_staging(clinic_slug="p2-fix4b")
+    stg_enc = FieldEncryptor.for_staging(clinic_slug="p2-fix4b", job_id=job_id)
     inserted_dup_ids: list[str] = []
     with staging_conn() as sconn:
         with sconn.cursor() as cur:

@@ -172,8 +172,10 @@ def run_cutover_preflight(
     if not expected_enclave_id:
         raise PreflightError("clinic_enclave_identifier_missing")
 
-    # 2. Verify active enclave & staging encryption keys round-trip and are strictly distinct
-    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(clinic_slug=clinic_meta["slug"])
+    # 2. Verify active enclave & per-job staging encryption keys round-trip and are strictly distinct
+    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(
+        clinic_slug=clinic_meta["slug"], job_id=job_id
+    )
     try:
         stg_encryptor.assert_distinct_key(encryptor)
     except ValueError as exc:
@@ -208,7 +210,11 @@ def run_cutover_preflight(
 
     # Check specific overlay requirements
     pat_cols = enclave_cols["fhir_patients"]
-    if pat_cols.get("phone") != "text" or "health_card_blind_index" not in pat_cols:
+    if (
+        pat_cols.get("phone") != "text"
+        or pat_cols.get("sin") != "text"
+        or "health_card_blind_index" not in pat_cols
+    ):
         raise PreflightError("enclave_patient_encryption_overlay_missing")
     if "is_historical_import" not in enclave_cols["fhir_encounters"]:
         raise PreflightError("enclave_encounter_historical_flag_missing")
@@ -373,7 +379,9 @@ def execute_cutover(
         raise PreflightError("job_not_found")
     clinic_meta = get_clinic_enclave_meta(staging_c, job_initial["clinic_id"])
     enclave_encryptor = encryptor or FieldEncryptor.for_clinic(clinic_slug=clinic_meta["slug"])
-    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(clinic_slug=clinic_meta["slug"])
+    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(
+        clinic_slug=clinic_meta["slug"], job_id=job_id
+    )
     resolved_enclave_storage, enclave_container = get_enclave_storage(
         clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]
     )
@@ -671,16 +679,27 @@ def execute_cutover(
                                             row_data["presented_form_url"] = existing_dr_url
 
                                     # Milestone 2: capture prior version before updating (staging-scoped key)!
+                                    # Guard against duplicate snapshots on retry so the earliest pre-batch
+                                    # state is always preserved.
                                     prior_enc = stg_encryptor.encrypt_json(dict(existing))
                                     with staging_c.cursor() as scur:
                                         scur.execute(
                                             """
-                                            INSERT INTO public.migration_prior_versions (
-                                                job_id, batch_id, target_table, enclave_row_id, encrypted_prior_row_json
-                                            ) VALUES (%s, %s, %s, %s, %s)
+                                            SELECT 1 FROM public.migration_prior_versions
+                                            WHERE batch_id = %s AND target_table = %s AND enclave_row_id = %s
+                                            LIMIT 1
                                             """,
-                                            (str(job_id), str(batch_id), table, str(existing["id"]), prior_enc),
+                                            (str(batch_id), table, str(existing["id"])),
                                         )
+                                        if scur.fetchone() is None:
+                                            scur.execute(
+                                                """
+                                                INSERT INTO public.migration_prior_versions (
+                                                    job_id, batch_id, target_table, enclave_row_id, encrypted_prior_row_json
+                                                ) VALUES (%s, %s, %s, %s, %s)
+                                                """,
+                                                (str(job_id), str(batch_id), table, str(existing["id"]), prior_enc),
+                                            )
                                     update_cols = [c for c in row_data.keys() if c not in {"id", "created_at"}]
                                     set_clause = sql.SQL(", ").join(
                                         sql.SQL("{col} = %s").format(col=sql.Identifier(c)) for c in update_cols
@@ -730,8 +749,11 @@ def execute_cutover(
                             )
                         processed_total += 1
 
-                    enclave_c.commit()
+                    # Commit staging FIRST (prior-version snapshots + record tracking) before committing enclave.
+                    # If a crash or failure occurs between commits, rollback sees the snapshot and leaves
+                    # pre-existing live enclave rows intact instead of deleting them.
                     staging_c.commit()
+                    enclave_c.commit()
                     if on_batch_progress:
                         on_batch_progress(processed_total)
 
@@ -965,7 +987,9 @@ def rollback_batch(
             raise RollbackBlockedError(f"invalid_job_status_for_rollback:{job['status']}")
 
         clinic_meta = get_clinic_enclave_meta(staging_c, job["clinic_id"])
-        stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(clinic_slug=clinic_meta["slug"])
+        stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(
+            clinic_slug=clinic_meta["slug"], job_id=job_id
+        )
         resolved_enclave_storage, enclave_container = get_enclave_storage(
             clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]
         )
@@ -1041,37 +1065,57 @@ def rollback_batch(
         if edited_rows:
             raise RollbackBlockedError(f"clinician_edited_rows_detected:{len(edited_rows)}")
 
-        # 2. Restore prior versions for delta-updated rows (Milestone 2)
+        # 2. Restore prior versions for delta-updated rows (Milestone 2).
+        # Because staging commits prior-version snapshots BEFORE enclave commits, a crash between
+        # the two commits can leave a snapshot in migration_prior_versions whose enclave UPDATE
+        # never committed. Restricting the restore UPDATE to WHERE migration_batch_id = target_batch_id
+        # ensures rows whose enclave commit never landed are left completely untouched, while rows
+        # that were updated by this batch are restored to their earliest pre-batch state.
         with staging_c.cursor() as scur:
             scur.execute(
-                "SELECT * FROM public.migration_prior_versions WHERE batch_id = %s ORDER BY captured_at DESC",
+                "SELECT * FROM public.migration_prior_versions WHERE batch_id = %s ORDER BY captured_at ASC",
                 (target_batch_id,),
             )
             prior_rows = scur.fetchall()
-        restored_keys: set[tuple[str, str]] = set()
+        seen_prior_keys: set[tuple[str, str]] = set()
+        protected_prior_ids: dict[str, set[str]] = {}
+        protected_blob_urls: set[str] = set()
         rows_restored = 0
         for pr in prior_rows:
             table = pr["target_table"]
+            row_id_str = str(pr["enclave_row_id"])
+            key = (table, row_id_str)
+            if key in seen_prior_keys:
+                continue
+            seen_prior_keys.add(key)
+            protected_prior_ids.setdefault(table, set()).add(row_id_str)
+
             table_col_types = enclave_col_types.get(table, {})
             prior_data = stg_encryptor.decrypt_json(pr["encrypted_prior_row_json"])
-            restored_keys.add((table, str(pr["enclave_row_id"])))
+            for url_col in ("content_url", "presented_form_url"):
+                uval = prior_data.get(url_col)
+                if isinstance(uval, str) and uval:
+                    protected_blob_urls.add(uval)
+
             update_cols = [c for c in prior_data.keys() if c not in {"id"}]
             set_clause = sql.SQL(", ").join(
                 sql.SQL("{col} = %s").format(col=sql.Identifier(c)) for c in update_cols
             )
             vals = [
                 _serialize_val(prior_data[c], table_col_types.get(c)) for c in update_cols
-            ] + [pr["enclave_row_id"]]
+            ] + [pr["enclave_row_id"], target_batch_id]
             with enclave_c.cursor() as ecur:
                 ecur.execute(
-                    sql.SQL("UPDATE public.{tbl} SET {sets} WHERE id = %s").format(
-                        tbl=sql.Identifier(table), sets=set_clause
-                    ),
+                    sql.SQL(
+                        "UPDATE public.{tbl} SET {sets} WHERE id = %s AND migration_batch_id = %s"
+                    ).format(tbl=sql.Identifier(table), sets=set_clause),
                     vals,
                 )
-            rows_restored += 1
+                if ecur.rowcount > 0:
+                    rows_restored += 1
 
-        # 3. Delete enclave migration_warnings & newly inserted rows in reverse FK order
+        # 3. Delete enclave migration_warnings & newly inserted rows in reverse FK order.
+        # Defense-in-depth: never delete any row present in migration_prior_versions for this batch.
         rows_deleted = 0
         with enclave_c.cursor() as ecur:
             ecur.execute(
@@ -1083,16 +1127,25 @@ def rollback_batch(
             rows_deleted += ecur.rowcount
 
         for table in reversed(WRITE_ORDER):
+            protected_ids = sorted(protected_prior_ids.get(table, set()))
             with enclave_c.cursor() as ecur:
-                ecur.execute(
-                    sql.SQL("DELETE FROM public.{tbl} WHERE {scol} = %s").format(
-                        tbl=sql.Identifier(table), scol=sql.Identifier(scope_col)
-                    ),
-                    (scope_val,),
-                )
+                if protected_ids:
+                    ecur.execute(
+                        sql.SQL(
+                            "DELETE FROM public.{tbl} WHERE {scol} = %s AND NOT (id::text = ANY(%s))"
+                        ).format(tbl=sql.Identifier(table), scol=sql.Identifier(scope_col)),
+                        (scope_val, protected_ids),
+                    )
+                else:
+                    ecur.execute(
+                        sql.SQL("DELETE FROM public.{tbl} WHERE {scol} = %s").format(
+                            tbl=sql.Identifier(table), scol=sql.Identifier(scope_col)
+                        ),
+                        (scope_val,),
+                    )
                 rows_deleted += ecur.rowcount
 
-        # 4. Delete blobs written by this batch
+        # 4. Delete blobs written by this batch (never delete blobs still referenced by restored/live rows)
         blobs_deleted = 0
         with staging_c.cursor() as scur:
             if use_job_scope:
@@ -1115,7 +1168,10 @@ def rollback_batch(
                     (str(job_id), target_batch_id),
                 )
             for r in scur.fetchall():
-                if target_storage.delete_blob(enclave_container, r["blob_target_path"]):
+                bpath = r["blob_target_path"]
+                if bpath in protected_blob_urls:
+                    continue
+                if target_storage.delete_blob(enclave_container, bpath):
                     blobs_deleted += 1
 
             scur.execute(

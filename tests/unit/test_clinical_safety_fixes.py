@@ -22,6 +22,7 @@ from app.core.cutover_writer import (
 from app.core.encryption import FieldEncryptor
 from app.core.fhir_mapper import map_patient_chart
 from app.core.jobs import create_job, get_job
+from app.core.normalizer import to_ontario_utc_timestamp
 from app.core.pipeline import run_dry_run_pipeline
 from app.core.staging_wipe import execute_staging_wipe
 from app.core.upload import LocalFSStorageBackend, store_original_file
@@ -232,7 +233,8 @@ def test_bug1_deceased_emergency_contact_language_and_unmapped_warnings(tmp_path
     pat = next(r.row for r in bundle.records if r.target_table == "fhir_patients")
     assert pat["deceased_boolean"] is True
     assert pat["active"] is False
-    assert pat["deceased_datetime"] == "2025-11-14"
+    assert pat["deceased_datetime"] == "2025-11-14T05:00:00+00:00"
+    assert pat["birth_date"] == "1945-07-12"
 
     # PreferredLanguage extracted & secondary official language preserved
     assert pat["preferred_language"] == "fr-CA"
@@ -496,7 +498,7 @@ def test_bug2_medication_future_end_date_stays_active_and_past_end_date_complete
     # Future EndDate -> active (NOT completed)
     assert meds["medication:SYN-MEDDATE-01:MED-FUTURE"]["status"] == "active"
     assert meds["medication:SYN-MEDDATE-01:MED-FUTURE"]["is_past_medication"] is False
-    assert meds["medication:SYN-MEDDATE-01:MED-FUTURE"]["effective_end"] == future_iso
+    assert meds["medication:SYN-MEDDATE-01:MED-FUTURE"]["effective_end"] == to_ontario_utc_timestamp(future_iso)
     assert med_reqs["med_request:SYN-MEDDATE-01:MED-FUTURE"]["status"] == "active"
     assert med_reqs["med_request:SYN-MEDDATE-01:MED-FUTURE"]["is_past_medication"] is False
 
@@ -507,7 +509,7 @@ def test_bug2_medication_future_end_date_stays_active_and_past_end_date_complete
     # Past EndDate -> completed
     assert meds["medication:SYN-MEDDATE-01:MED-PAST"]["status"] == "completed"
     assert meds["medication:SYN-MEDDATE-01:MED-PAST"]["is_past_medication"] is True
-    assert meds["medication:SYN-MEDDATE-01:MED-PAST"]["effective_end"] == past_iso
+    assert meds["medication:SYN-MEDDATE-01:MED-PAST"]["effective_end"] == to_ontario_utc_timestamp(past_iso)
     assert med_reqs["med_request:SYN-MEDDATE-01:MED-PAST"]["status"] == "completed"
     assert med_reqs["med_request:SYN-MEDDATE-01:MED-PAST"]["is_past_medication"] is True
 
