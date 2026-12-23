@@ -67,6 +67,7 @@ services:
       AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
       FIELD_ENCRYPTION_KEY: bG9jYWxfZGV2X2ZpZWxkX2VuY3J5cHRpb25fa2V5XzM=
       BLIND_INDEX_KEY: bG9jYWxfZGV2X2JsaW5kX2luZGV4X2tleV8zMl9ieXQ=
+      STAGING_FIELD_ENCRYPTION_KEY: ${STAGING_FIELD_ENCRYPTION_KEY:-bG9jYWxfZGV2X3N0YWdpbmdfZW5jcnlwdGlvbl9rZXk=}
       AUTH_SECRET_KEY: local-dev-auth-secret-change-in-prod
       MALWARE_SCANNER_BACKEND: clamav
       CLAMAV_HOST: clamav
@@ -92,6 +93,7 @@ services:
       AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
       FIELD_ENCRYPTION_KEY: bG9jYWxfZGV2X2ZpZWxkX2VuY3J5cHRpb25fa2V5XzM=
       BLIND_INDEX_KEY: bG9jYWxfZGV2X2JsaW5kX2luZGV4X2tleV8zMl9ieXQ=
+      STAGING_FIELD_ENCRYPTION_KEY: ${STAGING_FIELD_ENCRYPTION_KEY:-bG9jYWxfZGV2X3N0YWdpbmdfZW5jcnlwdGlvbl9rZXk=}
       AUTH_SECRET_KEY: local-dev-auth-secret-change-in-prod
       MALWARE_SCANNER_BACKEND: clamav
       CLAMAV_HOST: clamav

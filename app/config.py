@@ -49,6 +49,8 @@ class Settings(BaseSettings):
 
     field_encryption_key: str = Field(default=LOCAL_DEFAULT_ENC_KEY, alias="FIELD_ENCRYPTION_KEY")
     blind_index_key: str = Field(default=LOCAL_DEFAULT_BLIND_KEY, alias="BLIND_INDEX_KEY")
+    staging_field_encryption_key: str = Field(default="", alias="STAGING_FIELD_ENCRYPTION_KEY")
+    staging_blind_index_key: str = Field(default="", alias="STAGING_BLIND_INDEX_KEY")
     auth_secret_key: str = Field(default=LOCAL_DEFAULT_AUTH_SECRET, alias="AUTH_SECRET_KEY")
 
     malware_scanner_backend: Literal["stub_local", "clamav", "defender"] = Field(
@@ -86,6 +88,20 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def enforce_fail_closed_outside_local(self) -> "Settings":
         """BUILD_SPEC Section 8: refuse to start outside local mode with stub scanner or local keys."""
+        if (
+            self.staging_field_encryption_key
+            and self.staging_field_encryption_key.strip() == self.field_encryption_key.strip()
+        ):
+            raise ValueError(
+                "STAGING_FIELD_ENCRYPTION_KEY must be distinct from FIELD_ENCRYPTION_KEY."
+            )
+        if (
+            self.staging_blind_index_key
+            and self.staging_blind_index_key.strip() == self.blind_index_key.strip()
+        ):
+            raise ValueError(
+                "STAGING_BLIND_INDEX_KEY must be distinct from BLIND_INDEX_KEY."
+            )
         if self.app_env != "local":
             if self.malware_scanner_backend == "stub_local":
                 raise ValueError(

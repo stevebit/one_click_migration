@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import tempfile
@@ -14,7 +15,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app import __version__
 from app.adapters import ADAPTERS
@@ -57,6 +58,9 @@ from app.core.staging_wipe import (
     execute_staging_wipe,
 )
 from app.core.upload import (
+    DEFAULT_SAS_TTL_MINUTES,
+    MAX_SAS_TTL_MINUTES,
+    MIN_SAS_TTL_MINUTES,
     STREAM_CHUNK_SIZE,
     UPLOADABLE_JOB_STATUSES,
     PayloadTooLargeError,
@@ -75,6 +79,7 @@ from app.core.upload import (
 )
 from app.core.validator import (
     accept_failed_patient,
+    is_duplicate_patient_warning_code,
     mark_sample_chart_reviewed,
     record_cutover_signoff,
     record_final_acceptance,
@@ -139,7 +144,7 @@ class SASUploadPrepareRequest(BaseModel):
     file_role: str
     original_filename: str
     expected_size_bytes: int | None = None
-    ttl_minutes: int = 30
+    ttl_minutes: int = Field(default=DEFAULT_SAS_TTL_MINUTES, ge=MIN_SAS_TTL_MINUTES, le=MAX_SAS_TTL_MINUTES)
 
 
 class QueueDryRunRequest(BaseModel):
@@ -905,13 +910,49 @@ def api_resolve_warning(
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinician_signoff_authority(user, job["clinic_id"])
+        if job["status"] not in {"awaiting_signoff", "failed"}:
+            raise HTTPException(
+                status_code=409,
+                detail=f"invalid_job_status_for_warning_resolution:{job['status']}",
+            )
         with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, warning_code, severity, resolved
+                FROM public.migration_warnings
+                WHERE id = %s AND job_id = %s
+                FOR UPDATE
+                """,
+                (str(warning_id), str(job_id)),
+            )
+            warn = cur.fetchone()
+            if not warn:
+                raise HTTPException(status_code=404, detail="warning_not_found")
+            if is_duplicate_patient_warning_code(warn["warning_code"]):
+                conn.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail="duplicate_warning_requires_duplicate_resolution",
+                )
             cur.execute(
                 "UPDATE public.migration_warnings SET resolved = true, resolved_by = %s WHERE id = %s AND job_id = %s RETURNING id",
                 (str(user.id), str(warning_id), str(job_id)),
             )
-            if not cur.fetchone():
-                raise HTTPException(status_code=404, detail="warning_not_found")
+            cur.execute(
+                "SELECT count(*) AS cnt FROM public.migration_warnings WHERE job_id = %s AND severity = 'blocking' AND resolved = false",
+                (str(job_id),),
+            )
+            blocking_left = int(cur.fetchone()["cnt"])
+            recon = dict(job.get("reconciliation_json") or {})
+            recon["blocking_unresolved_warnings"] = blocking_left
+            cur.execute(
+                """
+                UPDATE public.migration_jobs
+                SET reconciliation_json = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                (json.dumps(recon), str(job_id)),
+            )
         write_staging_audit(
             conn,
             clinic_id=job["clinic_id"],
@@ -1027,6 +1068,9 @@ def api_rollback(
         try:
             with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
                 result = rollback_batch(sconn, econn, job_id=job_id, actor_id=user.id, actor_role=user.role)
+        except JobAlreadyProcessingError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409, detail="job_already_processing") from exc
         except (RollbackBlockedError, IllegalStateTransitionError, ValueError) as exc:
             sconn.rollback()
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1080,6 +1124,8 @@ def api_wipe(
         "status": dest["status"],
         "destruction_confirmed": dest["status"] == "destruction_confirmed",
         "key_purged": bool(dest["key_purged"]),
+        "backup_retention_expired": bool(dest.get("backup_retention_expired", False)),
+        "staging_key_scope": dest.get("staging_key_scope"),
         "blobs_deleted": dest["blobs_deleted"],
         "rows_deleted": dest["rows_deleted"],
     }
@@ -1121,6 +1167,8 @@ def api_confirm_destruction(
         "status": dest["status"],
         "destruction_confirmed": dest["status"] == "destruction_confirmed",
         "key_purged": bool(dest["key_purged"]),
+        "backup_retention_expired": bool(dest.get("backup_retention_expired", False)),
+        "staging_key_scope": dest.get("staging_key_scope"),
         "confirmed_at": str(dest["confirmed_at"]) if dest.get("confirmed_at") else None,
     }
 
@@ -1216,7 +1264,7 @@ def ui_job_detail(
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
-        encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
+        encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -1233,8 +1281,10 @@ def ui_job_detail(
                            SELECT 1 FROM public.migration_warnings w
                            WHERE w.job_id = p.job_id
                              AND w.patient_staging_id = p.id
-                             AND w.severity = 'blocking'
-                             AND w.warning_code LIKE 'intra_job_duplicate%%'
+                             AND (
+                                 w.warning_code LIKE 'intra_job_duplicate%%'
+                                 OR w.warning_code IN ('patient_hin_dob_conflict', 'patient_probable_duplicate')
+                             )
                              AND w.resolved = false
                        ) AS has_unresolved_duplicate
                 FROM public.migration_patients p
@@ -1295,6 +1345,7 @@ def ui_job_detail(
                     "source_path": w["source_path"],
                     "raw_text": encryptor.decrypt_str(w["encrypted_raw_text"]),
                     "resolved": w["resolved"],
+                    "requires_duplicate_resolution": is_duplicate_patient_warning_code(w["warning_code"]),
                 }
                 for w in cur.fetchall()
             ]
@@ -1395,7 +1446,7 @@ def ui_sample_chart_comparison(
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
-        encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
+        encryptor = FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT * FROM public.migration_patients WHERE id = %s AND job_id = %s",
@@ -1439,6 +1490,7 @@ def ui_sample_chart_comparison(
                     "source_path": w["source_path"],
                     "raw_text": encryptor.decrypt_str(w["encrypted_raw_text"]),
                     "resolved": w["resolved"],
+                    "requires_duplicate_resolution": is_duplicate_patient_warning_code(w["warning_code"]),
                 }
                 for w in cur.fetchall()
             ]

@@ -29,9 +29,21 @@ def _derive_32_byte_key(raw_key: str) -> bytes:
 
 
 class FieldEncryptor:
-    """Clinic-scoped AES-256-GCM encryptor using Northstar's enc:v1: wire format."""
+    """AES-256-GCM encryptor using Northstar's enc:v1: wire format.
 
-    def __init__(self, key_material: str | None = None, blind_key_material: str | None = None) -> None:
+    Supports strict key separation between:
+    - Enclave clinic keys (`for_clinic` / `for_enclave`): long-lived clinic keys protecting live enclave PHI.
+    - Staging-scoped keys (`for_staging` / `for_staging_clinic_id`): ephemeral staging keys that can be
+      cryptographically purged in Stage 6 without affecting any live enclave data.
+    """
+
+    def __init__(
+        self,
+        key_material: str | None = None,
+        blind_key_material: str | None = None,
+        *,
+        key_scope: str = "enclave",
+    ) -> None:
         if key_material is None or blind_key_material is None:
             from app.core.secrets import get_secret_provider
 
@@ -42,19 +54,20 @@ class FieldEncryptor:
         self._key = _derive_32_byte_key(key_material)
         self._blind_key = _derive_32_byte_key(blind_key_material)
         self._aesgcm = AESGCM(self._key)
+        self.key_scope = key_scope
 
-    @classmethod
-    def for_clinic(cls, clinic_slug: str | None = None, secret_provider=None) -> "FieldEncryptor":
-        """Build a clinic-scoped FieldEncryptor using KeyVaultSecretProvider (Azure KV or local env)."""
-        from app.core.secrets import get_secret_provider
+    @property
+    def key_fingerprint(self) -> str:
+        """Non-sensitive 16-hex SHA-256 fingerprint of the active AES key (never exposes key material)."""
+        return hashlib.sha256(self._key).hexdigest()[:16]
 
-        provider = secret_provider or get_secret_provider()
-        enc_key, blind_key = provider.get_clinic_encryption_keys(clinic_slug=clinic_slug)
-        return cls(key_material=enc_key, blind_key_material=blind_key)
+    def assert_distinct_key(self, other: "FieldEncryptor") -> None:
+        """Fail closed if two encryptors (e.g. staging vs enclave) share identical AES key material."""
+        if hmac.compare_digest(self._key, other._key):
+            raise ValueError("staging_and_enclave_keys_must_be_separate")
 
-    @classmethod
-    def for_clinic_id(cls, conn, clinic_id, secret_provider=None) -> "FieldEncryptor":
-        """Resolve clinic_slug from migration_clinics and build a clinic-scoped FieldEncryptor."""
+    @staticmethod
+    def _resolve_clinic_slug(conn, clinic_id) -> str | None:
         clinic_slug: str | None = None
         if conn is not None and clinic_id is not None:
             with conn.cursor() as cur:
@@ -65,7 +78,60 @@ class FieldEncryptor:
                 row = cur.fetchone()
             if row:
                 clinic_slug = row["slug"] or row["enclave_identifier"]
+        return clinic_slug
+
+    @classmethod
+    def for_clinic(cls, clinic_slug: str | None = None, secret_provider=None) -> "FieldEncryptor":
+        """Build an enclave clinic-scoped FieldEncryptor using KeyVaultSecretProvider."""
+        from app.core.secrets import get_secret_provider
+
+        provider = secret_provider or get_secret_provider()
+        enc_key, blind_key = provider.get_clinic_encryption_keys(clinic_slug=clinic_slug)
+        return cls(key_material=enc_key, blind_key_material=blind_key, key_scope="enclave")
+
+    @classmethod
+    def for_enclave(cls, clinic_slug: str | None = None, secret_provider=None) -> "FieldEncryptor":
+        """Explicit alias for for_clinic(): builds the live enclave clinic FieldEncryptor."""
         return cls.for_clinic(clinic_slug=clinic_slug, secret_provider=secret_provider)
+
+    @classmethod
+    def for_clinic_id(cls, conn, clinic_id, secret_provider=None) -> "FieldEncryptor":
+        """Resolve clinic_slug from migration_clinics and build an enclave clinic FieldEncryptor."""
+        clinic_slug = cls._resolve_clinic_slug(conn, clinic_id)
+        return cls.for_clinic(clinic_slug=clinic_slug, secret_provider=secret_provider)
+
+    @classmethod
+    def for_enclave_clinic_id(cls, conn, clinic_id, secret_provider=None) -> "FieldEncryptor":
+        """Explicit alias for for_clinic_id(): builds the live enclave clinic FieldEncryptor."""
+        return cls.for_clinic_id(conn, clinic_id, secret_provider=secret_provider)
+
+    @classmethod
+    def for_staging(
+        cls,
+        clinic_slug: str | None = None,
+        *,
+        job_id: str | None = None,
+        secret_provider=None,
+    ) -> "FieldEncryptor":
+        """Build a staging-scoped FieldEncryptor strictly separate from the live enclave clinic key."""
+        from app.core.secrets import get_secret_provider
+
+        provider = secret_provider or get_secret_provider()
+        enc_key, blind_key = provider.get_staging_encryption_keys(clinic_slug=clinic_slug, job_id=job_id)
+        return cls(key_material=enc_key, blind_key_material=blind_key, key_scope="staging")
+
+    @classmethod
+    def for_staging_clinic_id(
+        cls,
+        conn,
+        clinic_id,
+        *,
+        job_id: str | None = None,
+        secret_provider=None,
+    ) -> "FieldEncryptor":
+        """Resolve clinic_slug from migration_clinics and build a staging-scoped FieldEncryptor."""
+        clinic_slug = cls._resolve_clinic_slug(conn, clinic_id)
+        return cls.for_staging(clinic_slug=clinic_slug, job_id=job_id, secret_provider=secret_provider)
 
     def encrypt_str(self, plaintext: str | None) -> str | None:
         if plaintext is None:

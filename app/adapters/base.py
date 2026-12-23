@@ -12,6 +12,7 @@ from typing import Any
 
 from app.core.cds_parser import ParsedPatientChart
 from app.core.fhir_mapper import StagedRecord, _display_id, _parse_int, _stable_hash
+from app.core.normalizer import localize_ontario_timestamp
 
 
 def parse_readme_manifest(readme_bytes: bytes | None) -> dict[str, Any]:
@@ -65,6 +66,7 @@ def parse_appointments_csv(
     *,
     source_system: str,
     patient_key_to_uuid: dict[str, str],
+    source_tag: str | None = None,
 ) -> list[StagedRecord]:
     if not csv_bytes:
         return []
@@ -77,10 +79,16 @@ def parse_appointments_csv(
         patient_uuid = patient_key_to_uuid.get(pkey)
         if not patient_uuid:
             continue
-        apt_id = norm.get("appointmentid") or norm.get("appointment_id") or f"csv-{idx}"
+        explicit_apt_id = norm.get("appointmentid") or norm.get("appointment_id")
+        if explicit_apt_id:
+            apt_id = explicit_apt_id
+        elif source_tag:
+            apt_id = f"csv-{source_tag}-{idx}"
+        else:
+            apt_id = f"csv-{idx}"
         apt_date = norm.get("date") or norm.get("appointmentdate") or ""
         apt_time = norm.get("starttime") or norm.get("time") or "09:00"
-        start_iso = f"{apt_date[:10]}T{apt_time[:5]}:00+00:00" if apt_date else None
+        start_iso = localize_ontario_timestamp(apt_date, apt_time) if apt_date else None
         rec_key = f"appointment_csv:{pkey}:{apt_id}"
         records.append(
             StagedRecord(
@@ -188,23 +196,71 @@ class EMRAdapter(ABC):
     def parse_supplements(
         self,
         *,
-        readme_bytes: bytes | None,
-        patient_list_bytes: bytes | None,
-        appointments_bytes: bytes | None,
-        address_book_bytes: bytes | None,
+        readme_bytes: bytes | list[bytes] | None,
+        patient_list_bytes: bytes | list[bytes] | None,
+        appointments_bytes: bytes | list[bytes] | None,
+        address_book_bytes: bytes | list[bytes] | None,
         patient_key_to_uuid: dict[str, str],
     ) -> tuple[dict[str, Any], list[StagedRecord]]:
-        manifest = parse_readme_manifest(readme_bytes)
-        plist = parse_patient_list_csv(patient_list_bytes)
+        def _as_list(val: bytes | list[bytes] | None) -> list[bytes]:
+            if val is None:
+                return []
+            if isinstance(val, list):
+                return [b for b in val if b]
+            return [val] if val else []
+
+        manifest: dict[str, Any] = {}
+        readme_total = 0
+        has_readme_total = False
+        for rb in _as_list(readme_bytes):
+            part = parse_readme_manifest(rb)
+            if "readme_total_patients" in part:
+                readme_total += int(part["readme_total_patients"])
+                has_readme_total = True
+            for k, v in part.items():
+                if k != "readme_total_patients" and k not in manifest:
+                    manifest[k] = v
+        if has_readme_total:
+            manifest["readme_total_patients"] = readme_total
+
+        plist: list[dict[str, str]] = []
+        for plb in _as_list(patient_list_bytes):
+            plist.extend(parse_patient_list_csv(plb))
         if plist:
             manifest["patient_list_total_patients"] = len(plist)
+
         records: list[StagedRecord] = []
-        records.extend(
-            parse_appointments_csv(
-                appointments_bytes,
+        apt_list = _as_list(appointments_bytes)
+        seen_apt_keys: dict[str, str] = {}
+        for file_idx, ab in enumerate(apt_list):
+            source_tag = f"f{file_idx + 1}" if len(apt_list) > 1 else None
+            parsed_apts = parse_appointments_csv(
+                ab,
                 source_system=self.source_system,
                 patient_key_to_uuid=patient_key_to_uuid,
+                source_tag=source_tag,
             )
-        )
-        records.extend(parse_address_book_csv(address_book_bytes, source_system=self.source_system))
+            for rec in parsed_apts:
+                prior_hash = seen_apt_keys.get(rec.source_record_key)
+                if prior_hash is not None and prior_hash != rec.source_content_hash:
+                    disambig_key = f"{rec.source_record_key}:f{file_idx + 1}"
+                    rec = StagedRecord(
+                        target_table=rec.target_table,
+                        source_system=rec.source_system,
+                        source_record_key=disambig_key,
+                        source_content_hash=rec.source_content_hash,
+                        row={
+                            **rec.row,
+                            "display_id": _display_id("APT", self.source_system, disambig_key),
+                        },
+                        blob_staging_path=rec.blob_staging_path,
+                        blob_target_path=rec.blob_target_path,
+                        blob_content_type=rec.blob_content_type,
+                        blob_sha256=rec.blob_sha256,
+                    )
+                seen_apt_keys[rec.source_record_key] = rec.source_content_hash
+                records.append(rec)
+
+        for abb in _as_list(address_book_bytes):
+            records.extend(parse_address_book_csv(abb, source_system=self.source_system))
         return manifest, records

@@ -144,32 +144,116 @@ def normalize_attachment_path(raw_path: str) -> str:
     return raw_path.replace("\\", "/").lstrip("./").strip()
 
 
+def _parent_dir(path_key: str) -> str:
+    if "/" not in path_key:
+        return ""
+    return path_key.rsplit("/", 1)[0]
+
+
 def resolve_companion_file(
     raw_path: str,
     zip_member_index: dict[str, str],
     patient_id: str | None = None,
     source_dir: str | None = None,
 ) -> str | None:
-    """Resolve companion file relative to patient folder first, then normalized path or basename."""
+    """Resolve companion file strictly within the patient's own folder or an unambiguous shared root.
+
+    NEVER performs a global basename fallback across the whole ZIP — doing so risks silently
+    attaching another patient's identically named file (e.g. ``lab.pdf``).
+    """
     norm = normalize_attachment_path(raw_path)
+    if not norm:
+        return None
+    if ".." in Path(norm).parts:
+        return None
+
     low = norm.lower()
-    if source_dir:
-        dir_norm = normalize_attachment_path(source_dir).rstrip("/")
-        if dir_norm and dir_norm != ".":
-            rel_key = f"{dir_norm}/{norm}".lower()
-            if rel_key in zip_member_index:
-                return zip_member_index[rel_key]
-    if low in zip_member_index:
+    dir_norm = normalize_attachment_path(source_dir).rstrip("/").lower() if source_dir else ""
+    if dir_norm == ".":
+        dir_norm = ""
+
+    # Identify directories belonging to other patients: any non-root directory containing
+    # an XML file that is neither this patient's folder nor an ancestor of it.
+    other_patient_dirs: set[str] = set()
+    for k in zip_member_index:
+        if k.endswith(".xml"):
+            pdir = _parent_dir(k)
+            if pdir and pdir != dir_norm and not dir_norm.startswith(f"{pdir}/"):
+                other_patient_dirs.add(pdir)
+
+    def _in_other_patient_dir(member_key: str) -> bool:
+        for od in other_patient_dirs:
+            if member_key == od or member_key.startswith(f"{od}/"):
+                return True
+        return False
+
+    base = Path(low).name
+
+    # 1. Patient's own folder (exact relative path, patient-prefixed, or unambiguous nested file inside own folder)
+    if dir_norm:
+        rel_key = f"{dir_norm}/{low}"
+        if rel_key in zip_member_index and not _in_other_patient_dir(rel_key):
+            return zip_member_index[rel_key]
+        if patient_id and "/" not in low:
+            pref_key = f"{dir_norm}/{patient_id.lower()}_{base}"
+            if pref_key in zip_member_index and not _in_other_patient_dir(pref_key):
+                return zip_member_index[pref_key]
+        own_prefix = f"{dir_norm}/"
+        own_matches = [
+            actual
+            for k, actual in zip_member_index.items()
+            if k.startswith(own_prefix)
+            and not _in_other_patient_dir(k)
+            and Path(k).name.lower() == base
+        ]
+        if len(own_matches) == 1:
+            return own_matches[0]
+        if patient_id and len(own_matches) == 0:
+            pref = f"{patient_id.lower()}_{base}"
+            own_pref_matches = [
+                actual
+                for k, actual in zip_member_index.items()
+                if k.startswith(own_prefix)
+                and not _in_other_patient_dir(k)
+                and Path(k).name.lower() == pref
+            ]
+            if len(own_pref_matches) == 1:
+                return own_pref_matches[0]
+
+    # 2. Explicitly shared root (exact normalized path at ZIP root or under a shared wrapper root,
+    #    ONLY if unambiguous and NOT inside another patient's folder).
+    if low in zip_member_index and not _in_other_patient_dir(low):
+        # If the patient lives in a dedicated folder and raw_path is a bare filename at ZIP root,
+        # reject if any other patient folder also contains a file with the same basename (ambiguous).
+        if dir_norm and "/" not in low:
+            other_folder_same_base = any(
+                _in_other_patient_dir(k) and Path(k).name.lower() == base
+                for k in zip_member_index
+            )
+            if other_folder_same_base:
+                return None
         return zip_member_index[low]
-    base = Path(norm).name.lower()
-    for k, actual in zip_member_index.items():
-        if Path(k).name.lower() == base:
-            return actual
-    if patient_id:
-        pref = f"{patient_id.lower()}_{base}"
-        for k, actual in zip_member_index.items():
-            if Path(k).name.lower() == pref:
-                return actual
+
+    if dir_norm:
+        parent_root = _parent_dir(dir_norm)
+        if parent_root and not _in_other_patient_dir(parent_root):
+            shared_cand = f"{parent_root}/{low}"
+            if shared_cand in zip_member_index and not _in_other_patient_dir(shared_cand):
+                if "/" not in low:
+                    other_folder_same_base = any(
+                        _in_other_patient_dir(k) and Path(k).name.lower() == base
+                        for k in zip_member_index
+                    )
+                    if other_folder_same_base:
+                        return None
+                return zip_member_index[shared_cand]
+
+    # Exact patient-ID-prefixed file at ZIP root (never scanning into other folders)
+    if patient_id and "/" not in low:
+        root_pref = f"{patient_id.lower()}_{base}"
+        if root_pref in zip_member_index and not _in_other_patient_dir(root_pref):
+            return zip_member_index[root_pref]
+
     return None
 
 

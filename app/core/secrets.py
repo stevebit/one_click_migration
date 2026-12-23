@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import os
 import re
 import time
@@ -32,6 +35,14 @@ def _sanitize_slug_for_env(slug: str) -> str:
     return re.sub(r"[^A-Z0-9_]+", "_", slug.strip().upper()).strip("_")
 
 
+def _derive_domain_separated_key(base_key: str, *, domain: str, scope: str | None = None) -> str:
+    """Derive a deterministic 32-byte base64 key cryptographically separate from base_key."""
+    seed = hashlib.sha256(base_key.encode("utf-8")).digest()
+    msg = f"northstar:migration:{domain}:{(scope or 'default').strip().lower()}".encode("utf-8")
+    derived = hmac.new(seed, msg, hashlib.sha256).digest()
+    return base64.b64encode(derived).decode("ascii")
+
+
 class KeyVaultSecretProvider(ABC):
     """Abstract secret provider supporting clinic-scoped Key Vault secrets."""
 
@@ -40,10 +51,33 @@ class KeyVaultSecretProvider(ABC):
         """Retrieve a required secret by logical name. Must fail-closed if missing."""
 
     def get_clinic_encryption_keys(self, clinic_slug: str | None = None) -> tuple[str, str]:
-        """Return (field_encryption_key, blind_index_key) scoped to the clinic."""
+        """Return enclave (field_encryption_key, blind_index_key) scoped to the clinic."""
         enc = self.get_secret("field-encryption-key", clinic_slug=clinic_slug)
         blind = self.get_secret("blind-index-key", clinic_slug=clinic_slug)
         return enc, blind
+
+    def get_staging_encryption_keys(
+        self, clinic_slug: str | None = None, *, job_id: str | None = None
+    ) -> tuple[str, str]:
+        """Return staging-scoped (staging_field_encryption_key, staging_blind_index_key).
+
+        Strictly separate from the clinic's live enclave key so Stage 6 cryptographic erasure of
+        the staging key never affects live enclave data.
+        """
+        enc = self.get_secret("staging-field-encryption-key", clinic_slug=clinic_slug)
+        try:
+            blind = self.get_secret("staging-blind-index-key", clinic_slug=clinic_slug)
+        except SecretProviderError:
+            blind = _derive_domain_separated_key(enc, domain="staging-blind:v1", scope=clinic_slug)
+        if job_id:
+            # Optional job-level subkey derivation when explicitly requested
+            enc = _derive_domain_separated_key(enc, domain="staging-job-enc:v1", scope=f"{clinic_slug or 'default'}:{job_id}")
+        return enc, blind
+
+    def invalidate_staging_keys(self, clinic_slug: str | None = None) -> None:
+        """Invalidate cached staging-scoped keys only, leaving enclave clinic keys untouched."""
+        self.invalidate("staging-field-encryption-key", clinic_slug=clinic_slug)
+        self.invalidate("staging-blind-index-key", clinic_slug=clinic_slug)
 
     def get_auth_secret_key(self) -> str:
         return self.get_secret("auth-secret-key")
@@ -92,6 +126,8 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
         fallback_map = {
             "FIELD_ENCRYPTION_KEY": settings.field_encryption_key,
             "BLIND_INDEX_KEY": settings.blind_index_key,
+            "STAGING_FIELD_ENCRYPTION_KEY": settings.staging_field_encryption_key,
+            "STAGING_BLIND_INDEX_KEY": settings.staging_blind_index_key,
             "AUTH_SECRET_KEY": settings.auth_secret_key,
             "ENCLAVE_DATABASE_URL": settings.enclave_database_url,
             "ENCLAVE_STORAGE_CONNECTION_STRING": settings.azure_storage_connection_string,
@@ -102,6 +138,43 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
         if not val:
             raise SecretProviderError(f"Missing local secret: {name}")
         return val
+
+    def get_staging_encryption_keys(
+        self, clinic_slug: str | None = None, *, job_id: str | None = None
+    ) -> tuple[str, str]:
+        """Return a local staging-scoped key pair guaranteed distinct from the enclave clinic key.
+
+        Uses STAGING_FIELD_ENCRYPTION_KEY / CLINIC_<SLUG>_STAGING_FIELD_ENCRYPTION_KEY when set,
+        otherwise derives a domain-separated local staging key so local dev works out of the box.
+        """
+        settings = get_settings()
+        if settings.app_env != "local":
+            raise SecretProviderError("LocalEnvSecretProvider is forbidden outside APP_ENV=local.")
+
+        enclave_enc, enclave_blind = self.get_clinic_encryption_keys(clinic_slug=clinic_slug)
+        try:
+            staging_enc = self.get_secret("staging-field-encryption-key", clinic_slug=clinic_slug)
+        except SecretProviderError:
+            staging_enc = _derive_domain_separated_key(
+                enclave_enc, domain="staging-enc:v1", scope=clinic_slug
+            )
+        if staging_enc.strip() == enclave_enc.strip():
+            raise SecretProviderError("staging_and_enclave_encryption_keys_must_be_distinct")
+
+        try:
+            staging_blind = self.get_secret("staging-blind-index-key", clinic_slug=clinic_slug)
+        except SecretProviderError:
+            staging_blind = _derive_domain_separated_key(
+                enclave_blind, domain="staging-blind:v1", scope=clinic_slug
+            )
+        if staging_blind.strip() == enclave_blind.strip():
+            raise SecretProviderError("staging_and_enclave_blind_keys_must_be_distinct")
+
+        if job_id:
+            staging_enc = _derive_domain_separated_key(
+                staging_enc, domain="staging-job-enc:v1", scope=f"{clinic_slug or 'default'}:{job_id}"
+            )
+        return staging_enc, staging_blind
 
 
 DEFAULT_PLATFORM_VAULT_SLUG = "platform"

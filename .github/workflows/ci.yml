@@ -17,7 +17,7 @@ jobs:
         ports:
           - 5433:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U migration_user -d migration_staging"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -30,7 +30,7 @@ jobs:
         ports:
           - 5434:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U enclave_user -d clinic_enclave"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -45,18 +45,85 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install -e ".[dev]"
-      - name: Load local schemas
+        run: pip install -e ".[dev,azure]"
+      - name: Start ClamAV daemon container
         run: |
-          PGPASSWORD=migration_local_password psql -h localhost -p 5433 -U migration_user -d migration_staging -f app/db/schema/staging/001_staging_schema.sql
-          PGPASSWORD=enclave_local_password psql -h localhost -p 5434 -U enclave_user -d clinic_enclave -f app/db/schema/target/northstar_staging_chart_subset.sql
-          PGPASSWORD=enclave_local_password psql -h localhost -p 5434 -U enclave_user -d clinic_enclave -f app/db/schema/target/required_enclave_overlay.sql
+          docker build -t ci-clamav ./docker/clamav
+          docker run -d --name ci-clamav -p 127.0.0.1:3310:3310 ci-clamav
+          python - <<'PY'
+          import socket, sys, time
+
+          deadline = time.time() + 180
+          while time.time() < deadline:
+              try:
+                  with socket.create_connection(("127.0.0.1", 3310), timeout=3) as s:
+                      s.settimeout(3)
+                      s.sendall(b"zPING\x00")
+                      resp = s.recv(64)
+                      if b"PONG" in resp:
+                          print("ClamAV ready on 127.0.0.1:3310")
+                          sys.exit(0)
+              except OSError:
+                  pass
+              time.sleep(2)
+          print("Timed out waiting for ClamAV on 127.0.0.1:3310", file=sys.stderr)
+          sys.exit(1)
+          PY
+      - name: Wait for Azurite blob service
+        run: |
+          python - <<'PY'
+          import socket, sys, time
+
+          deadline = time.time() + 30
+          while time.time() < deadline:
+              try:
+                  with socket.create_connection(("127.0.0.1", 10000), timeout=2):
+                      print("Azurite ready on 127.0.0.1:10000")
+                      sys.exit(0)
+              except OSError:
+                  time.sleep(1)
+          print("Timed out waiting for Azurite on 127.0.0.1:10000", file=sys.stderr)
+          sys.exit(1)
+          PY
+      - name: Run Alembic migrations and initialize staging least-privilege role
+        env:
+          ALEMBIC_DATABASE_URL: postgresql://migration_user:migration_local_password@localhost:5433/migration_staging
+          STAGING_DATABASE_URL: postgresql://migration_user:migration_local_password@localhost:5433/migration_staging
+          PGHOST: localhost
+          PGPORT: "5433"
+          PGPASSWORD: migration_local_password
+          POSTGRES_USER: migration_user
+          POSTGRES_DB: migration_staging
+          MIGRATION_APP_PASSWORD: migration_app_local_password
+        run: |
+          alembic upgrade head
+          alembic current
+          sh app/db/init/099_init_staging_roles.sh
+      - name: Load enclave schemas and initialize enclave least-privilege role
+        env:
+          PGHOST: localhost
+          PGPORT: "5434"
+          PGPASSWORD: enclave_local_password
+          POSTGRES_USER: enclave_user
+          POSTGRES_DB: clinic_enclave
+          ENCLAVE_APP_PASSWORD: enclave_app_local_password
+        run: |
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5434 -U enclave_user -d clinic_enclave -f app/db/schema/target/northstar_staging_chart_subset.sql
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5434 -U enclave_user -d clinic_enclave -f app/db/schema/target/required_enclave_overlay.sql
+          sh app/db/init/099_init_enclave_roles.sh
       - name: PHIPA copy hygiene check
-        run: "! grep -rn -i 'phipa compliant' app/ tests/"
+        run: "! grep -rn -i 'phipa compliant' app/ tests/ docs/ README.md BUILD_SPEC.md"
       - name: Run pytest suite
         env:
           APP_ENV: local
           STAGING_DATABASE_URL: postgresql://migration_user:migration_local_password@localhost:5433/migration_staging
           ENCLAVE_DATABASE_URL: postgresql://enclave_user:enclave_local_password@localhost:5434/clinic_enclave
+          ALEMBIC_DATABASE_URL: postgresql://migration_user:migration_local_password@localhost:5433/migration_staging
           STORAGE_BACKEND: azure
+          CLAMAV_HOST: 127.0.0.1
+          CLAMAV_PORT: "3310"
+          STAGING_FIELD_ENCRYPTION_KEY: bG9jYWxfZGV2X3N0YWdpbmdfZW5jcnlwdGlvbl9rZXk=
         run: pytest -v
+      - name: Stop ClamAV daemon container
+        if: always()
+        run: docker rm -f ci-clamav || true

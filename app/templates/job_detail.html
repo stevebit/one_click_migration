@@ -210,6 +210,8 @@
         <td>
           {% if w.resolved %}
             <span class="badge badge-ok">Resolved</span>
+          {% elif w.requires_duplicate_resolution %}
+            <span class="badge badge-warn">Use Skip Duplicate / Keep Separate</span>
           {% elif user.role == 'clinic_clinician' %}
             <button class="btn btn-secondary" style="padding:4px 8px;" onclick="resolveWarning('{{ w.id }}')">Resolve</button>
           {% else %}
@@ -321,7 +323,8 @@ async function acceptFailedPatient(pid) {
 
 async function resolveWarning(wid) {
   const res = await fetch(`/api/jobs/${JOB_ID}/warnings/${wid}/resolve`, { method: 'POST', headers: csrfHeaders() });
-  if (res.ok) { window.location.reload(); } else { showToast('Could not resolve warning', false); }
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) { window.location.reload(); } else { showToast(data.detail || 'Could not resolve warning', false); }
 }
 
 async function reviewSuggestion(sid, decision) {

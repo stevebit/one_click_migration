@@ -33,7 +33,7 @@ from app.core.auth import (
 from app.core.cutover_writer import PreflightError, execute_cutover
 from app.core.jobs import create_job, get_job, queue_dry_run, release_job_lock, try_acquire_job_lock
 from app.core.pipeline import run_dry_run_pipeline
-from app.core.staging_wipe import WipeBlockedError, execute_staging_wipe
+from app.core.staging_wipe import WipeBlockedError, confirm_staging_destruction, execute_staging_wipe
 from app.core.upload import (
     EICAR_SIGNATURE,
     ClamAVMalwareScanner,
@@ -232,9 +232,22 @@ def test_item1_stage6_wipe_with_skipped_duplicates_and_quarantined_files(clean_d
             confirm_key_purged=True,
             confirm_dicom_disposition=True,
         )
-        assert dest["status"] == "destruction_confirmed"
+        assert dest["status"] == "deletion_requested"
+        assert dest["key_purged"] is True
+        assert dest["backup_retention_expired"] is False
         assert dest["blobs_deleted"] >= 4
         assert dest["rows_deleted"] >= 5
+
+        dest_confirmed = confirm_staging_destruction(
+            sconn,
+            econn,
+            job_id=job["id"],
+            actor_id=clinician.id,
+            actor_role=clinician.role,
+            confirm_key_purged=True,
+            confirm_backup_retention_expired=True,
+        )
+        assert dest_confirmed["status"] == "destruction_confirmed"
 
         # Quarantine blobs and ALL staging blobs under jobs/{job_id}/ must be gone
         assert storage.list_prefix(settings.staging_container, f"jobs/{job['id']}/") == []
@@ -909,7 +922,8 @@ def test_item13_alembic_ready_probe_and_worker_sigterm(clean_databases, monkeypa
         timeout=30,
     )
     assert cur_res.returncode == 0, cur_res.stderr
-    assert "0002_hardening_and_queue_columns" in cur_res.stdout
+    assert "0003_staging_key_separation" in cur_res.stdout
+    assert "(head)" in cur_res.stdout
 
     # 2. /ready returns 200 when healthy (including real ClamAV on localhost:3310)
     monkeypatch.setenv("MALWARE_SCANNER_BACKEND", "clamav")
@@ -1049,9 +1063,21 @@ def test_validation_check2_full_six_stage_lifecycle_as_least_privilege_roles(cle
             dest = execute_staging_wipe(
                 sconn, econn, job_id=job["id"], actor_id=uid, actor_role=clin.role, confirm_key_purged=True
             )
-            assert dest["status"] == "destruction_confirmed"
+            assert dest["status"] == "deletion_requested"
+            assert dest["backup_retention_expired"] is False
             assert dest["blobs_deleted"] >= 4
             assert dest["rows_deleted"] >= 10
+
+            dest_confirmed = confirm_staging_destruction(
+                sconn,
+                econn,
+                job_id=job["id"],
+                actor_id=uid,
+                actor_role=clin.role,
+                confirm_key_purged=True,
+                confirm_backup_retention_expired=True,
+            )
+            assert dest_confirmed["status"] == "destruction_confirmed"
     finally:
         close_pools()
         monkeypatch.undo()
@@ -1180,7 +1206,14 @@ def test_validation_check3_e2e_cookie_csrf_http_ui_workflow(clean_databases):
         f"/api/jobs/{job_id}/wipe?confirm_key_purged=true&confirm_dicom_disposition=true",
         headers={"X-CSRF-Token": csrf},
     )
-    assert r_wipe.status_code == 200 and r_wipe.json()["status"] == "destruction_confirmed"
+    assert r_wipe.status_code == 200 and r_wipe.json()["status"] == "deletion_requested"
+    assert r_wipe.json()["backup_retention_expired"] is False
+    r_conf = client.post(
+        f"/api/jobs/{job_id}/confirm-destruction",
+        json={"confirm_key_purged": True, "confirm_backup_retention_expired": True},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r_conf.status_code == 200 and r_conf.json()["status"] == "destruction_confirmed"
     r_cert = client.get(f"/api/jobs/{job_id}/certificate.pdf")
     assert r_cert.status_code == 200 and r_cert.content.startswith(b"%PDF")
 

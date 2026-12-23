@@ -22,6 +22,20 @@ NON_INJECTION_SCREENING_GAP_NOTICE = (
     "optional clinician-reviewed PDF extraction."
 )
 
+DUPLICATE_PATIENT_WARNING_PREFIX = "intra_job_duplicate"
+DUPLICATE_PATIENT_WARNING_EXACT_CODES = frozenset(
+    {
+        "patient_hin_dob_conflict",
+        "patient_probable_duplicate",
+    }
+)
+
+
+def is_duplicate_patient_warning_code(warning_code: str | None) -> bool:
+    """Return True if a warning represents a duplicate-patient conflict requiring explicit duplicate resolution."""
+    code = (warning_code or "").strip().lower()
+    return code.startswith(DUPLICATE_PATIENT_WARNING_PREFIX) or code in DUPLICATE_PATIENT_WARNING_EXACT_CODES
+
 
 def compute_staged_data_hash(conn: psycopg.Connection, job_id: UUID | str) -> str:
     """Deterministic SHA-256 over all staged records, warnings, and mapper version."""
@@ -212,7 +226,7 @@ def resolve_duplicate_patient(
     if job["status"] not in {"awaiting_signoff", "failed"}:
         raise ValueError(f"invalid_job_status_for_duplicate_resolution:{job['status']}")
 
-    encryptor = encryptor or FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
+    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
     email_cleared = False
     skipped_records = 0
 
@@ -291,15 +305,17 @@ def resolve_duplicate_patient(
                 )
                 email_cleared = True
 
-        # Resolve blocking duplicate warnings for this patient
+        # Resolve duplicate-patient warnings for this patient (intra-job and enclave duplicate/conflict)
         cur.execute(
             """
             UPDATE public.migration_warnings
             SET resolved = true, resolved_by = %s
             WHERE job_id = %s
               AND patient_staging_id = %s
-              AND severity = 'blocking'
-              AND warning_code LIKE 'intra_job_duplicate%%'
+              AND (
+                  warning_code LIKE 'intra_job_duplicate%%'
+                  OR warning_code IN ('patient_hin_dob_conflict', 'patient_probable_duplicate')
+              )
               AND resolved = false
             """,
             (str(user.id), str(job_id), str(patient_staging_id)),
@@ -402,7 +418,7 @@ def accept_failed_patient(
     if job["status"] not in {"awaiting_signoff", "failed"}:
         raise ValueError(f"invalid_job_status_for_accept_failed:{job['status']}")
 
-    encryptor = encryptor or FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
+    encryptor = encryptor or FieldEncryptor.for_staging_clinic_id(conn, job["clinic_id"])
 
     with conn.cursor() as cur:
         cur.execute(

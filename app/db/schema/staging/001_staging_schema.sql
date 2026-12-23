@@ -265,6 +265,10 @@ CREATE TABLE IF NOT EXISTS public.migration_destruction_records (
     blobs_deleted integer DEFAULT 0 NOT NULL,
     rows_deleted integer DEFAULT 0 NOT NULL,
     key_purged boolean DEFAULT false NOT NULL,
+    key_purged_at timestamp with time zone,
+    backup_retention_expired boolean DEFAULT false NOT NULL,
+    backup_retention_expired_at timestamp with time zone,
+    staging_key_scope text,
     verification_json jsonb DEFAULT '{}'::jsonb NOT NULL
 );
 

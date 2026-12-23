@@ -19,7 +19,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "mapped": {"awaiting_signoff", "failed"},
     "awaiting_signoff": {"approved", "rejected", "failed"},
     "approved": {"cutting_over", "rejected", "failed"},
-    "cutting_over": {"cut_over", "failed", "rolled_back"},
+    "cutting_over": {"cut_over", "failed"},
     "cut_over": {"accepted", "rolled_back", "failed"},
     "accepted": {"wiped", "failed"},
     "wiped": set(),

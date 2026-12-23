@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import posixpath
@@ -43,6 +44,9 @@ ALLOWED_FILE_ROLES = frozenset(
     }
 )
 UPLOADABLE_JOB_STATUSES = frozenset({"uploaded"})
+MIN_SAS_TTL_MINUTES = 1
+MAX_SAS_TTL_MINUTES = 60
+DEFAULT_SAS_TTL_MINUTES = 30
 STREAM_CHUNK_SIZE = 65536
 _UNSAFE_SEGMENT_CHARS_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _UNSAFE_FILENAME_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -73,6 +77,81 @@ def validate_file_role(file_role: str) -> str:
     if not isinstance(file_role, str) or file_role not in ALLOWED_FILE_ROLES:
         raise SecurityScanError("invalid_file_role", f"Disallowed file_role: {file_role!r}")
     return file_role
+
+
+def validate_sas_ttl_minutes(ttl_minutes: int) -> int:
+    """Strictly bound direct-to-Blob SAS upload TTL to [MIN_SAS_TTL_MINUTES, MAX_SAS_TTL_MINUTES]."""
+    if isinstance(ttl_minutes, bool) or not isinstance(ttl_minutes, int):
+        raise ValueError(
+            f"invalid_sas_ttl_minutes:must_be_between_{MIN_SAS_TTL_MINUTES}_and_{MAX_SAS_TTL_MINUTES}"
+        )
+    if ttl_minutes < MIN_SAS_TTL_MINUTES or ttl_minutes > MAX_SAS_TTL_MINUTES:
+        raise ValueError(
+            f"invalid_sas_ttl_minutes:must_be_between_{MIN_SAS_TTL_MINUTES}_and_{MAX_SAS_TTL_MINUTES}"
+        )
+    return ttl_minutes
+
+
+def compute_file_sha256(file_path: Path) -> str:
+    """Compute SHA-256 hex digest of a file on disk using bounded streaming reads."""
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(STREAM_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def download_verified_file(
+    storage: StorageBackend,
+    container: str,
+    path: str,
+    dest_path: Path,
+    *,
+    expected_sha256: str | None,
+) -> int:
+    """Download a blob to dest_path and verify its SHA-256 matches expected_sha256 (fail-closed)."""
+    expected = (expected_sha256 or "").strip().lower()
+    if not expected:
+        raise SecurityScanError(
+            "file_integrity_sha256_missing",
+            "file_integrity_sha256_missing: Missing recorded SHA-256 digest",
+        )
+    size = storage.download_to_file(container, path, dest_path)
+    actual = compute_file_sha256(dest_path).lower()
+    if not hmac.compare_digest(actual, expected):
+        dest_path.unlink(missing_ok=True)
+        raise SecurityScanError(
+            "file_integrity_sha256_mismatch",
+            "file_integrity_sha256_mismatch: Downloaded blob SHA-256 does not match recorded digest",
+        )
+    return size
+
+
+def get_verified_bytes(
+    storage: StorageBackend,
+    container: str,
+    path: str,
+    *,
+    expected_sha256: str | None,
+) -> bytes:
+    """Download blob bytes and verify their SHA-256 matches expected_sha256 (fail-closed)."""
+    expected = (expected_sha256 or "").strip().lower()
+    if not expected:
+        raise SecurityScanError(
+            "file_integrity_sha256_missing",
+            "file_integrity_sha256_missing: Missing recorded SHA-256 digest",
+        )
+    data = storage.get_bytes(container, path)
+    actual = hashlib.sha256(data).hexdigest().lower()
+    if not hmac.compare_digest(actual, expected):
+        raise SecurityScanError(
+            "file_integrity_sha256_mismatch",
+            "file_integrity_sha256_mismatch: Downloaded blob SHA-256 does not match recorded digest",
+        )
+    return data
 
 
 def sanitize_path_segment(value: str | None, *, fallback: str = "unknown", max_len: int = 80) -> str:
@@ -313,15 +392,16 @@ class AzureBlobStorageBackend(StorageBackend):
         except Exception:
             return False
 
-    def generate_upload_sas(self, container: str, path: str, *, ttl_minutes: int = 30) -> dict[str, Any]:
+    def generate_upload_sas(self, container: str, path: str, *, ttl_minutes: int = DEFAULT_SAS_TTL_MINUTES) -> dict[str, Any]:
         validate_blob_path(path)
+        ttl = validate_sas_ttl_minutes(ttl_minutes)
         cc = self._ensure_container(container)
         parsed = _parse_azure_conn_str(self._connection_string)
         account_name = parsed.get("AccountName") or self._client.account_name
         account_key = parsed.get("AccountKey") or getattr(self._client.credential, "account_key", None)
         if not account_name or not account_key:
             raise RuntimeError("sas_generation_requires_account_key")
-        expiry = datetime.now(timezone.utc) + timedelta(minutes=max(1, ttl_minutes))
+        expiry = datetime.now(timezone.utc) + timedelta(minutes=ttl)
         sas_token = generate_blob_sas(
             account_name=account_name,
             container_name=container,
@@ -997,7 +1077,13 @@ def scan_job_files(
         os.close(tmp_fd)
         tmp_path = Path(tmp_name)
         try:
-            storage.download_to_file(settings.staging_container, f["storage_path"], tmp_path)
+            download_verified_file(
+                storage,
+                settings.staging_container,
+                f["storage_path"],
+                tmp_path,
+                expected_sha256=f["sha256"],
+            )
             summary = scan_uploaded_file_path(
                 f["original_filename"], f["file_role"], tmp_path, scratch_dir=scratch_dir
             )
@@ -1230,12 +1316,13 @@ def prepare_sas_upload(
     expected_size_bytes: int | None,
     created_by: UUID | str,
     actor_role: str,
-    ttl_minutes: int = 30,
+    ttl_minutes: int = DEFAULT_SAS_TTL_MINUTES,
     storage: StorageBackend | None = None,
 ) -> dict[str, Any]:
-    """Generate a short-lived direct-to-Blob SAS upload URL and track it in migration_upload_sessions."""
+    """Generate a short-lived direct-to-Blob SAS upload URL targeting an isolated sas_inbox path."""
     settings = get_settings()
     validate_file_role(file_role)
+    ttl = validate_sas_ttl_minutes(ttl_minutes)
     if expected_size_bytes is not None:
         if expected_size_bytes < 0:
             raise ValueError("invalid_expected_size")
@@ -1249,11 +1336,13 @@ def prepare_sas_upload(
 
     storage = storage or get_storage()
     nonce = uuid.uuid4().hex[:12]
-    storage_path = validate_blob_path(
-        f"jobs/{job_id}/originals/{file_role}/{nonce}_{safe_name}",
+    # Mint SAS exclusively to an untrusted client-writable inbox path; on completion the server
+    # copies verified bytes to an immutable server-only path under jobs/{job_id}/originals/.
+    sas_inbox_path = validate_blob_path(
+        f"jobs/{job_id}/sas_inbox/{file_role}/{nonce}_{safe_name}",
         required_prefix=f"jobs/{job_id}/",
     )
-    sas_info = storage.generate_upload_sas(settings.staging_container, storage_path, ttl_minutes=ttl_minutes)
+    sas_info = storage.generate_upload_sas(settings.staging_container, sas_inbox_path, ttl_minutes=ttl)
 
     with conn.cursor() as cur:
         cur.execute(
@@ -1270,7 +1359,7 @@ def prepare_sas_upload(
                 file_role,
                 safe_name,
                 int(expected_size_bytes or 0),
-                storage_path,
+                sas_inbox_path,
                 str(created_by),
             ),
         )
@@ -1290,7 +1379,7 @@ def prepare_sas_upload(
             "file_role": file_role,
             "size_bytes": int(expected_size_bytes or 0),
             "upload_method": "direct_sas",
-            "blob_path": storage_path,
+            "blob_path": sas_inbox_path,
         },
     )
     return {
@@ -1310,7 +1399,7 @@ def complete_sas_upload(
     expected_clinic_id: UUID | str | None = None,
     storage: StorageBackend | None = None,
 ) -> dict[str, Any]:
-    """Finalize a direct-to-Blob SAS upload: verify scope, size <= limit, stream SHA-256, register migration_file."""
+    """Finalize a direct-to-Blob SAS upload: verify scope & size, copy to immutable server-only path, record SHA-256."""
     settings = get_settings()
     storage = storage or get_storage()
     with conn.cursor() as cur:
@@ -1325,16 +1414,16 @@ def complete_sas_upload(
         if sess["status"] != "in_progress" or not sess.get("storage_path"):
             raise ValueError("sas_upload_session_not_active")
         validate_file_role(sess["file_role"])
-        storage_path = validate_blob_path(
+        sas_inbox_path = validate_blob_path(
             sess["storage_path"],
             required_prefix=f"jobs/{sess['job_id']}/",
         )
-        if not storage.exists(settings.staging_container, storage_path):
+        if not storage.exists(settings.staging_container, sas_inbox_path):
             raise ValueError("sas_blob_not_uploaded")
 
-        actual_size = storage.get_blob_size(settings.staging_container, storage_path)
+        actual_size = storage.get_blob_size(settings.staging_container, sas_inbox_path)
         if actual_size > settings.max_upload_bytes:
-            storage.delete_blob(settings.staging_container, storage_path)
+            storage.delete_blob(settings.staging_container, sas_inbox_path)
             cur.execute(
                 "UPDATE public.migration_upload_sessions SET status = 'aborted' WHERE id = %s",
                 (str(session_id),),
@@ -1346,17 +1435,39 @@ def complete_sas_upload(
         os.close(tmp_fd)
         tmp_path = Path(tmp_name)
         try:
-            storage.download_to_file(settings.staging_container, storage_path, tmp_path)
+            storage.download_to_file(settings.staging_container, sas_inbox_path, tmp_path)
             hasher = hashlib.sha256()
+            downloaded_size = 0
             with open(tmp_path, "rb") as fh:
                 while True:
                     buf = fh.read(STREAM_CHUNK_SIZE)
                     if not buf:
                         break
+                    downloaded_size += len(buf)
+                    if downloaded_size > settings.max_upload_bytes:
+                        storage.delete_blob(settings.staging_container, sas_inbox_path)
+                        cur.execute(
+                            "UPDATE public.migration_upload_sessions SET status = 'aborted' WHERE id = %s",
+                            (str(session_id),),
+                        )
+                        raise PayloadTooLargeError("payload_too_large")
                     hasher.update(buf)
             digest = hasher.hexdigest()
+
+            # Seal into an immutable server-only path that the client's blob-scoped SAS cannot write to.
+            sealed_nonce = uuid.uuid4().hex[:8]
+            safe_name = sanitize_blob_filename(sess["original_filename"])
+            immutable_storage_path = validate_blob_path(
+                f"jobs/{sess['job_id']}/originals/{sess['file_role']}/{digest[:12]}_{sealed_nonce}_{safe_name}",
+                required_prefix=f"jobs/{sess['job_id']}/",
+            )
+            storage.put_file(settings.staging_container, immutable_storage_path, tmp_path)
         finally:
             tmp_path.unlink(missing_ok=True)
+
+        # Remove the client-writable SAS inbox blob now that the sealed copy is durably stored.
+        if sas_inbox_path != immutable_storage_path:
+            storage.delete_blob(settings.staging_container, sas_inbox_path)
 
         cur.execute(
             """
@@ -1370,17 +1481,17 @@ def complete_sas_upload(
                 str(sess["job_id"]),
                 str(sess["clinic_id"]),
                 sess["file_role"],
-                sess["original_filename"],
-                storage_path,
-                actual_size,
+                safe_name,
+                immutable_storage_path,
+                downloaded_size,
                 digest,
                 str(actor_id),
             ),
         )
         rec = dict(cur.fetchone())
         cur.execute(
-            "UPDATE public.migration_upload_sessions SET status = 'completed', received_bytes = %s WHERE id = %s",
-            (actual_size, str(session_id)),
+            "UPDATE public.migration_upload_sessions SET status = 'completed', received_bytes = %s, storage_path = %s WHERE id = %s",
+            (downloaded_size, immutable_storage_path, str(session_id)),
         )
 
     write_staging_audit(
@@ -1395,7 +1506,7 @@ def complete_sas_upload(
         actor_role=actor_role,
         details={
             "file_role": sess["file_role"],
-            "size_bytes": actual_size,
+            "size_bytes": downloaded_size,
             "sha256": digest,
             "upload_method": "direct_sas",
         },

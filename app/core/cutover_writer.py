@@ -21,7 +21,13 @@ from app.core.jobs import (
     transition_job,
     try_acquire_job_lock,
 )
-from app.core.upload import StorageBackend, get_enclave_storage, get_storage
+from app.core.upload import (
+    SecurityScanError,
+    StorageBackend,
+    get_enclave_storage,
+    get_storage,
+    get_verified_bytes,
+)
 from app.core.validator import compute_staged_data_hash
 from app.db.session import get_clinic_enclave_meta
 
@@ -80,15 +86,31 @@ def _detect_clinician_edit(existing: dict[str, Any]) -> list[str]:
         reasons.append("updated_at_after_created_at")
     if existing.get("reviewed_at") is not None:
         reasons.append("reviewed_at_set")
+    if existing.get("reviewed_by") is not None:
+        reasons.append("reviewed_by_set")
     if existing.get("review_datetime") is not None:
         reasons.append("review_datetime_set")
     review_status = existing.get("review_status")
     if isinstance(review_status, str) and review_status.strip().lower() not in {"", "unreviewed"}:
         reasons.append(f"review_status={review_status}")
-    if existing.get("physician_approved") is True or existing.get("physician_approved_at") is not None:
+    if (
+        existing.get("physician_approved") is True
+        or existing.get("physician_approved_at") is not None
+        or existing.get("physician_approved_by") is not None
+    ):
         reasons.append("physician_approved")
-    if existing.get("physician_review_completed_at") is not None:
+    if (
+        existing.get("physician_review_completed_at") is not None
+        or existing.get("physician_review_started_at") is not None
+        or existing.get("physician_reviewer_id") is not None
+        or existing.get("sign_and_send_opened_at") is not None
+    ):
         reasons.append("physician_review_completed")
+    prs = existing.get("physician_review_status")
+    if isinstance(prs, str) and prs.strip().lower() not in {"", "pending", "not_applicable"}:
+        reasons.append(f"physician_review_status={prs}")
+    if existing.get("signed_at") is not None or existing.get("signed_by") is not None:
+        reasons.append("signed")
     return reasons
 
 
@@ -106,8 +128,9 @@ def run_cutover_preflight(
     *,
     job_id: UUID | str,
     encryptor: FieldEncryptor,
+    staging_encryptor: FieldEncryptor | None = None,
 ) -> dict[str, Any]:
-    """Verify valid sign-off hash, matching enclave schema + overlay, active encryption key."""
+    """Verify valid sign-off hash, matching enclave schema + overlay, separate staging/enclave keys."""
     job = get_job(staging_c, job_id)
     if not job:
         raise PreflightError("job_not_found")
@@ -149,10 +172,19 @@ def run_cutover_preflight(
     if not expected_enclave_id:
         raise PreflightError("clinic_enclave_identifier_missing")
 
-    # 2. Verify active encryption key round-trips
+    # 2. Verify active enclave & staging encryption keys round-trip and are strictly distinct
+    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(clinic_slug=clinic_meta["slug"])
+    try:
+        stg_encryptor.assert_distinct_key(encryptor)
+    except ValueError as exc:
+        raise PreflightError("staging_and_enclave_keys_must_be_separate") from exc
+
     probe = encryptor.encrypt_str("preflight-probe")
     if not probe or encryptor.decrypt_str(probe) != "preflight-probe":
         raise PreflightError("encryption_key_check_failed")
+    stg_probe = stg_encryptor.encrypt_str("staging-preflight-probe")
+    if not stg_probe or stg_encryptor.decrypt_str(stg_probe) != "staging-preflight-probe":
+        raise PreflightError("staging_encryption_key_check_failed")
 
     # 3. Compare live enclave schema with pinned subset + required overlay; refuse on ANY mismatch
     with enclave_c.cursor() as cur:
@@ -231,7 +263,7 @@ def run_cutover_preflight(
     seen_emails: set[str] = set()
     staged_email_owners: dict[str, tuple[str | None, str, str]] = {}
     for rec in staged_patient_rows:
-        pdata = encryptor.decrypt_json(rec["encrypted_row_json"])
+        pdata = stg_encryptor.decrypt_json(rec["encrypted_row_json"])
         raw_email = (pdata.get("email") or "").strip()
         if not raw_email:
             continue
@@ -277,7 +309,42 @@ def run_cutover_preflight(
     }
 
 
-def _serialize_val(val: Any) -> Any:
+def _load_enclave_column_types(enclave_c: psycopg.Connection) -> dict[str, dict[str, str]]:
+    """Return {table_name: {column_name: data_type}} for public enclave tables."""
+    with enclave_c.cursor() as ecur:
+        ecur.execute(
+            """
+            SELECT table_name, column_name, data_type
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+            """
+        )
+        col_types: dict[str, dict[str, str]] = {}
+        for row in ecur.fetchall():
+            col_types.setdefault(row["table_name"], {})[row["column_name"]] = row["data_type"]
+    return col_types
+
+
+def _serialize_val(val: Any, column_data_type: str | None = None) -> Any:
+    """Adapt Python values for psycopg writes, preserving native lists for PostgreSQL ARRAY columns."""
+    if val is None:
+        return None
+    col_type = (column_data_type or "").strip().upper()
+    if col_type == "ARRAY" or col_type.endswith("[]"):
+        if isinstance(val, list):
+            return val
+        if isinstance(val, tuple):
+            return list(val)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        return parsed
+                except ValueError:
+                    pass
+        return val
     if isinstance(val, (dict, list)):
         return json.dumps(val, default=str)
     return val
@@ -293,6 +360,7 @@ def execute_cutover(
     storage: StorageBackend | None = None,
     enclave_storage: StorageBackend | None = None,
     encryptor: FieldEncryptor | None = None,
+    staging_encryptor: FieldEncryptor | None = None,
     crash_after_records: int | None = None,
     on_batch_progress: Callable[[int], None] | None = None,
     _lock_held: bool = False,
@@ -304,7 +372,8 @@ def execute_cutover(
     if not job_initial:
         raise PreflightError("job_not_found")
     clinic_meta = get_clinic_enclave_meta(staging_c, job_initial["clinic_id"])
-    encryptor = encryptor or FieldEncryptor.for_clinic(clinic_slug=clinic_meta["slug"])
+    enclave_encryptor = encryptor or FieldEncryptor.for_clinic(clinic_slug=clinic_meta["slug"])
+    stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(clinic_slug=clinic_meta["slug"])
     resolved_enclave_storage, enclave_container = get_enclave_storage(
         clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]
     )
@@ -318,7 +387,13 @@ def execute_cutover(
 
     batch_id = None
     try:
-        preflight = run_cutover_preflight(staging_c, enclave_c, job_id=job_id, encryptor=encryptor)
+        preflight = run_cutover_preflight(
+            staging_c,
+            enclave_c,
+            job_id=job_id,
+            encryptor=enclave_encryptor,
+            staging_encryptor=stg_encryptor,
+        )
         job = get_job(staging_c, job_id)
         assert job is not None
         mode = "delta" if job["mode"] == "delta" else "initial"
@@ -378,6 +453,8 @@ def execute_cutover(
             )
         staging_c.commit()
 
+        enclave_col_types = _load_enclave_column_types(enclave_c)
+
         rows_written = 0
         rows_updated = 0
         rows_conflicted = 0
@@ -388,6 +465,7 @@ def execute_cutover(
 
         try:
             for table in WRITE_ORDER:
+                table_col_types = enclave_col_types.get(table, {})
                 with staging_c.cursor() as cur:
                     cur.execute(
                         """
@@ -407,7 +485,7 @@ def execute_cutover(
                         if crash_after_records is not None and processed_total >= crash_after_records:
                             raise RuntimeError("simulated_worker_crash_mid_cutover")
 
-                        row_data: dict[str, Any] = encryptor.decrypt_json(rec["encrypted_row_json"])
+                        row_data: dict[str, Any] = stg_encryptor.decrypt_json(rec["encrypted_row_json"])
                         row_data["migration_job_id"] = str(job_id)
                         row_data["migration_batch_id"] = str(batch_id)
                         row_data["source_system"] = rec["source_system"]
@@ -452,8 +530,11 @@ def execute_cutover(
                                 # New row: write blob FIRST before any DB row points to it
                                 if rec["blob_staging_path"] and rec["blob_target_path"]:
                                     if not target_storage.exists(enclave_container, rec["blob_target_path"]):
-                                        blob_bytes = staging_storage.get_bytes(
-                                            settings.staging_container, rec["blob_staging_path"]
+                                        blob_bytes = get_verified_bytes(
+                                            staging_storage,
+                                            settings.staging_container,
+                                            rec["blob_staging_path"],
+                                            expected_sha256=rec["blob_sha256"],
                                         )
                                         target_storage.put_bytes(
                                             enclave_container,
@@ -464,7 +545,7 @@ def execute_cutover(
                                         blobs_written += 1
 
                                 cols = list(row_data.keys())
-                                vals = [_serialize_val(row_data[c]) for c in cols]
+                                vals = [_serialize_val(row_data[c], table_col_types.get(c)) for c in cols]
                                 stmt = sql.SQL(
                                     "INSERT INTO public.{tbl} ({cols}) VALUES ({placeholders}) "
                                     "ON CONFLICT (source_system, source_record_key) WHERE source_record_key IS NOT NULL DO NOTHING "
@@ -526,7 +607,7 @@ def execute_cutover(
                                                     str(rec["patient_staging_id"]) if rec["patient_staging_id"] else None,
                                                     table,
                                                     conflict_path,
-                                                    encryptor.encrypt_str(conflict_text),
+                                                    stg_encryptor.encrypt_str(conflict_text),
                                                 ),
                                             )
                                 else:
@@ -565,8 +646,11 @@ def execute_cutover(
                                             ):
                                                 row_data["presented_form_url"] = existing_blob_url
                                         elif not target_storage.exists(enclave_container, rec["blob_target_path"]):
-                                            blob_bytes = staging_storage.get_bytes(
-                                                settings.staging_container, rec["blob_staging_path"]
+                                            blob_bytes = get_verified_bytes(
+                                                staging_storage,
+                                                settings.staging_container,
+                                                rec["blob_staging_path"],
+                                                expected_sha256=rec["blob_sha256"],
                                             )
                                             target_storage.put_bytes(
                                                 enclave_container,
@@ -586,8 +670,8 @@ def execute_cutover(
                                         if existing_dr_url and target_storage.exists(enclave_container, existing_dr_url):
                                             row_data["presented_form_url"] = existing_dr_url
 
-                                    # Milestone 2: capture prior version before updating!
-                                    prior_enc = encryptor.encrypt_json(dict(existing))
+                                    # Milestone 2: capture prior version before updating (staging-scoped key)!
+                                    prior_enc = stg_encryptor.encrypt_json(dict(existing))
                                     with staging_c.cursor() as scur:
                                         scur.execute(
                                             """
@@ -601,7 +685,9 @@ def execute_cutover(
                                     set_clause = sql.SQL(", ").join(
                                         sql.SQL("{col} = %s").format(col=sql.Identifier(c)) for c in update_cols
                                     )
-                                    vals = [_serialize_val(row_data[c]) for c in update_cols] + [existing["id"]]
+                                    vals = [
+                                        _serialize_val(row_data[c], table_col_types.get(c)) for c in update_cols
+                                    ] + [existing["id"]]
                                     ecur.execute(
                                         sql.SQL("UPDATE public.{tbl} SET {sets} WHERE id = %s").format(
                                             tbl=sql.Identifier(table), sets=set_clause
@@ -617,8 +703,11 @@ def execute_cutover(
                                 if rec["blob_staging_path"] and rec["blob_target_path"]:
                                     existing_blob_url = existing.get("content_url") or existing.get("presented_form_url")
                                     if existing_blob_url and not target_storage.exists(enclave_container, existing_blob_url):
-                                        blob_bytes = staging_storage.get_bytes(
-                                            settings.staging_container, rec["blob_staging_path"]
+                                        blob_bytes = get_verified_bytes(
+                                            staging_storage,
+                                            settings.staging_container,
+                                            rec["blob_staging_path"],
+                                            expected_sha256=rec["blob_sha256"],
                                         )
                                         target_storage.put_bytes(
                                             enclave_container,
@@ -664,6 +753,10 @@ def execute_cutover(
 
             for w in warnings:
                 w_key = f"warning:{w['id']}"
+                # Re-encrypt warning text from staging key -> enclave clinic key so Stage 6
+                # purge of the staging key never renders live enclave warnings undecryptable.
+                plain_warning_text = stg_encryptor.decrypt_str(w["encrypted_raw_text"])
+                enclave_warning_text = enclave_encryptor.encrypt_str(plain_warning_text)
                 with enclave_c.cursor() as ecur:
                     ecur.execute(
                         """
@@ -680,7 +773,7 @@ def execute_cutover(
                             w["warning_code"],
                             w["severity"],
                             w["source_path"],
-                            w["encrypted_raw_text"],
+                            enclave_warning_text,
                             str(job_id),
                             str(batch_id),
                             w["source_system"] or job["adapter_name"],
@@ -786,7 +879,9 @@ def execute_cutover(
                 raise
             enclave_c.rollback()
             staging_c.rollback()
-            if isinstance(exc, psycopg.errors.UniqueViolation):
+            if isinstance(exc, SecurityScanError):
+                err_code = exc.reason_code
+            elif isinstance(exc, psycopg.errors.UniqueViolation):
                 err_code = "cutover_unique_violation"
             elif isinstance(exc, psycopg.Error):
                 err_code = "cutover_db_error"
@@ -834,49 +929,64 @@ def rollback_batch(
     storage: StorageBackend | None = None,
     enclave_storage: StorageBackend | None = None,
     encryptor: FieldEncryptor | None = None,
+    staging_encryptor: FieldEncryptor | None = None,
+    _lock_held: bool = False,
 ) -> dict[str, Any]:
     """Rollback a cutover batch in reverse FK order.
 
     BUILD_SPEC 4.2 Stage 5:
-    - Rollback is available only until Final Acceptance ('accepted').
-    - If any imported row was edited in the enclave after import, STOP and report it;
-      never delete clinician work silently.
-    - For Milestone 2 delta updates, restore prior versions from migration_prior_versions.
+    - Acquires the same per-job PostgreSQL advisory lock used by execute_cutover() and
+      atomically verifies job status before touching any enclave rows.
+    - Rejects rollback while job status is 'cutting_over' or after Final Acceptance ('accepted'/'wiped').
+    - If any imported row was edited, reviewed, physician-approved, or signed in the enclave
+      after import, STOP and report it; never delete clinician work silently.
+    - For Milestone 2 delta updates, restore prior versions from migration_prior_versions,
+      preserving PostgreSQL ARRAY (e.g. text[]) columns as native lists.
     """
-    job = get_job(staging_c, job_id)
-    if not job:
-        raise ValueError("job_not_found")
-    clinic_meta = get_clinic_enclave_meta(staging_c, job["clinic_id"])
-    encryptor = encryptor or FieldEncryptor.for_clinic(clinic_slug=clinic_meta["slug"])
-    resolved_enclave_storage, enclave_container = get_enclave_storage(
-        clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]
-    )
-    target_storage = enclave_storage or (storage if storage is not None else resolved_enclave_storage)
-    if job["status"] in {"accepted", "wiped"}:
-        raise RollbackBlockedError("rollback_closed_after_final_acceptance")
+    acquired_here = False
+    if not _lock_held:
+        if not try_acquire_job_lock(staging_c, job_id):
+            raise JobAlreadyProcessingError("job_already_processing")
+        acquired_here = True
 
-    target_batch_id = str(batch_id or job["current_batch_id"])
-    if not target_batch_id or target_batch_id == "None":
-        raise ValueError("no_batch_to_rollback")
+    try:
+        # Atomically lock the job row while holding the per-job advisory lock so status cannot race with cutover.
+        with staging_c.cursor() as scur:
+            scur.execute("SELECT * FROM public.migration_jobs WHERE id = %s FOR UPDATE", (str(job_id),))
+            job_row = scur.fetchone()
+        job = dict(job_row) if job_row else None
+        if not job:
+            raise ValueError("job_not_found")
+        if job["status"] in {"accepted", "wiped"}:
+            raise RollbackBlockedError("rollback_closed_after_final_acceptance")
+        if job["status"] == "cutting_over":
+            raise RollbackBlockedError("rollback_blocked_while_cutting_over")
+        if job["status"] not in {"cut_over", "failed"}:
+            raise RollbackBlockedError(f"invalid_job_status_for_rollback:{job['status']}")
 
-    # Scope by migration_batch_id for delta/explicit batch rollbacks; for initial job rollback,
-    # scope by migration_job_id so idempotent retries cannot bypass clinician-edit checks or leave rows behind.
-    use_job_scope = (job["mode"] != "delta") and (batch_id is None)
-    scope_col = "migration_job_id" if use_job_scope else "migration_batch_id"
-    scope_val = str(job_id) if use_job_scope else target_batch_id
+        clinic_meta = get_clinic_enclave_meta(staging_c, job["clinic_id"])
+        stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(clinic_slug=clinic_meta["slug"])
+        resolved_enclave_storage, enclave_container = get_enclave_storage(
+            clinic_meta["enclave_identifier"], clinic_slug=clinic_meta["slug"]
+        )
+        target_storage = enclave_storage or (storage if storage is not None else resolved_enclave_storage)
 
-    # 1. Check for post-import clinician edits across all tables before deleting anything
-    edited_rows: list[str] = []
-    for table in WRITE_ORDER:
-        with enclave_c.cursor() as ecur:
-            ecur.execute(
-                """
-                SELECT column_name FROM information_schema.columns
-                WHERE table_schema = 'public' AND table_name = %s
-                """,
-                (table,),
-            )
-            col_names = {r["column_name"] for r in ecur.fetchall()}
+        target_batch_id = str(batch_id or job["current_batch_id"])
+        if not target_batch_id or target_batch_id == "None":
+            raise ValueError("no_batch_to_rollback")
+
+        # Scope by migration_batch_id for delta/explicit batch rollbacks; for initial job rollback,
+        # scope by migration_job_id so idempotent retries cannot bypass clinician-edit checks or leave rows behind.
+        use_job_scope = (job["mode"] != "delta") and (batch_id is None)
+        scope_col = "migration_job_id" if use_job_scope else "migration_batch_id"
+        scope_val = str(job_id) if use_job_scope else target_batch_id
+
+        enclave_col_types = _load_enclave_column_types(enclave_c)
+
+        # 1. Check for post-import clinician edits, reviews, approvals, or signatures across all tables
+        edited_rows: list[str] = []
+        for table in WRITE_ORDER:
+            col_names = set(enclave_col_types.get(table, {}).keys())
             checks = []
             if "meta_version_id" in col_names:
                 checks.append("meta_version_id > 1")
@@ -884,138 +994,171 @@ def rollback_batch(
                 checks.append("updated_at > created_at")
             if "reviewed_at" in col_names:
                 checks.append("reviewed_at IS NOT NULL")
+            if "reviewed_by" in col_names:
+                checks.append("reviewed_by IS NOT NULL")
             if "review_datetime" in col_names:
                 checks.append("review_datetime IS NOT NULL")
             if "review_status" in col_names:
-                checks.append("review_status IS NOT NULL AND lower(review_status) != 'unreviewed'")
+                checks.append("review_status IS NOT NULL AND lower(btrim(review_status)) NOT IN ('', 'unreviewed')")
+            if "physician_approved" in col_names:
+                checks.append("physician_approved IS TRUE")
+            if "physician_approved_at" in col_names:
+                checks.append("physician_approved_at IS NOT NULL")
+            if "physician_approved_by" in col_names:
+                checks.append("physician_approved_by IS NOT NULL")
+            if "physician_review_completed_at" in col_names:
+                checks.append("physician_review_completed_at IS NOT NULL")
+            if "physician_review_started_at" in col_names:
+                checks.append("physician_review_started_at IS NOT NULL")
+            if "physician_reviewer_id" in col_names:
+                checks.append("physician_reviewer_id IS NOT NULL")
+            if "sign_and_send_opened_at" in col_names:
+                checks.append("sign_and_send_opened_at IS NOT NULL")
+            if "physician_review_status" in col_names:
+                checks.append(
+                    "physician_review_status IS NOT NULL AND lower(btrim(physician_review_status)) NOT IN ('', 'pending', 'not_applicable')"
+                )
+            if "signed_at" in col_names:
+                checks.append("signed_at IS NOT NULL")
+            if "signed_by" in col_names:
+                checks.append("signed_by IS NOT NULL")
             if not checks:
                 continue
-            ecur.execute(
-                sql.SQL(
-                    "SELECT id FROM public.{tbl} WHERE {scol} = %s AND ({cond})"
-                ).format(
-                    tbl=sql.Identifier(table),
-                    scol=sql.Identifier(scope_col),
-                    cond=sql.SQL(" OR ".join(checks)),
-                ),
-                (scope_val,),
+            with enclave_c.cursor() as ecur:
+                ecur.execute(
+                    sql.SQL(
+                        "SELECT id FROM public.{tbl} WHERE {scol} = %s AND ({cond})"
+                    ).format(
+                        tbl=sql.Identifier(table),
+                        scol=sql.Identifier(scope_col),
+                        cond=sql.SQL(" OR ".join(checks)),
+                    ),
+                    (scope_val,),
+                )
+                for row in ecur.fetchall():
+                    edited_rows.append(f"{table}:{row['id']}")
+
+        if edited_rows:
+            raise RollbackBlockedError(f"clinician_edited_rows_detected:{len(edited_rows)}")
+
+        # 2. Restore prior versions for delta-updated rows (Milestone 2)
+        with staging_c.cursor() as scur:
+            scur.execute(
+                "SELECT * FROM public.migration_prior_versions WHERE batch_id = %s ORDER BY captured_at DESC",
+                (target_batch_id,),
             )
-            for row in ecur.fetchall():
-                edited_rows.append(f"{table}:{row['id']}")
+            prior_rows = scur.fetchall()
+        restored_keys: set[tuple[str, str]] = set()
+        rows_restored = 0
+        for pr in prior_rows:
+            table = pr["target_table"]
+            table_col_types = enclave_col_types.get(table, {})
+            prior_data = stg_encryptor.decrypt_json(pr["encrypted_prior_row_json"])
+            restored_keys.add((table, str(pr["enclave_row_id"])))
+            update_cols = [c for c in prior_data.keys() if c not in {"id"}]
+            set_clause = sql.SQL(", ").join(
+                sql.SQL("{col} = %s").format(col=sql.Identifier(c)) for c in update_cols
+            )
+            vals = [
+                _serialize_val(prior_data[c], table_col_types.get(c)) for c in update_cols
+            ] + [pr["enclave_row_id"]]
+            with enclave_c.cursor() as ecur:
+                ecur.execute(
+                    sql.SQL("UPDATE public.{tbl} SET {sets} WHERE id = %s").format(
+                        tbl=sql.Identifier(table), sets=set_clause
+                    ),
+                    vals,
+                )
+            rows_restored += 1
 
-    if edited_rows:
-        raise RollbackBlockedError(f"clinician_edited_rows_detected:{len(edited_rows)}")
-
-    # 2. Restore prior versions for delta-updated rows (Milestone 2)
-    with staging_c.cursor() as scur:
-        scur.execute(
-            "SELECT * FROM public.migration_prior_versions WHERE batch_id = %s ORDER BY captured_at DESC",
-            (target_batch_id,),
-        )
-        prior_rows = scur.fetchall()
-    restored_keys: set[tuple[str, str]] = set()
-    rows_restored = 0
-    for pr in prior_rows:
-        table = pr["target_table"]
-        prior_data = encryptor.decrypt_json(pr["encrypted_prior_row_json"])
-        restored_keys.add((table, str(pr["enclave_row_id"])))
-        update_cols = [c for c in prior_data.keys() if c not in {"id"}]
-        set_clause = sql.SQL(", ").join(
-            sql.SQL("{col} = %s").format(col=sql.Identifier(c)) for c in update_cols
-        )
-        vals = [_serialize_val(prior_data[c]) for c in update_cols] + [pr["enclave_row_id"]]
+        # 3. Delete enclave migration_warnings & newly inserted rows in reverse FK order
+        rows_deleted = 0
         with enclave_c.cursor() as ecur:
             ecur.execute(
-                sql.SQL("UPDATE public.{tbl} SET {sets} WHERE id = %s").format(
-                    tbl=sql.Identifier(table), sets=set_clause
-                ),
-                vals,
-            )
-        rows_restored += 1
-
-    # 3. Delete enclave migration_warnings & newly inserted rows in reverse FK order
-    rows_deleted = 0
-    with enclave_c.cursor() as ecur:
-        ecur.execute(
-            sql.SQL("DELETE FROM public.migration_warnings WHERE {scol} = %s").format(scol=sql.Identifier(scope_col)),
-            (scope_val,),
-        )
-        rows_deleted += ecur.rowcount
-
-    for table in reversed(WRITE_ORDER):
-        with enclave_c.cursor() as ecur:
-            ecur.execute(
-                sql.SQL("DELETE FROM public.{tbl} WHERE {scol} = %s").format(
-                    tbl=sql.Identifier(table), scol=sql.Identifier(scope_col)
+                sql.SQL("DELETE FROM public.migration_warnings WHERE {scol} = %s").format(
+                    scol=sql.Identifier(scope_col)
                 ),
                 (scope_val,),
             )
             rows_deleted += ecur.rowcount
 
-    # 4. Delete blobs written by this batch
-    blobs_deleted = 0
-    with staging_c.cursor() as scur:
-        if use_job_scope:
+        for table in reversed(WRITE_ORDER):
+            with enclave_c.cursor() as ecur:
+                ecur.execute(
+                    sql.SQL("DELETE FROM public.{tbl} WHERE {scol} = %s").format(
+                        tbl=sql.Identifier(table), scol=sql.Identifier(scope_col)
+                    ),
+                    (scope_val,),
+                )
+                rows_deleted += ecur.rowcount
+
+        # 4. Delete blobs written by this batch
+        blobs_deleted = 0
+        with staging_c.cursor() as scur:
+            if use_job_scope:
+                scur.execute(
+                    """
+                    SELECT DISTINCT blob_target_path FROM public.migration_records
+                    WHERE job_id = %s AND blob_target_path IS NOT NULL
+                    """,
+                    (str(job_id),),
+                )
+            else:
+                scur.execute(
+                    """
+                    SELECT DISTINCT blob_target_path FROM public.migration_records
+                    WHERE job_id = %s
+                      AND cutover_batch_id = %s
+                      AND blob_target_path IS NOT NULL
+                      AND cutover_status IN ('written', 'updated')
+                    """,
+                    (str(job_id), target_batch_id),
+                )
+            for r in scur.fetchall():
+                if target_storage.delete_blob(enclave_container, r["blob_target_path"]):
+                    blobs_deleted += 1
+
             scur.execute(
                 """
-                SELECT DISTINCT blob_target_path FROM public.migration_records
-                WHERE job_id = %s AND blob_target_path IS NOT NULL
-                """,
-                (str(job_id),),
-            )
-        else:
-            scur.execute(
-                """
-                SELECT DISTINCT blob_target_path FROM public.migration_records
-                WHERE job_id = %s
-                  AND cutover_batch_id = %s
-                  AND blob_target_path IS NOT NULL
-                  AND cutover_status IN ('written', 'updated')
+                UPDATE public.migration_records
+                SET cutover_status = 'rolled_back'
+                WHERE job_id = %s AND cutover_batch_id = %s
                 """,
                 (str(job_id), target_batch_id),
             )
-        for r in scur.fetchall():
-            if target_storage.delete_blob(enclave_container, r["blob_target_path"]):
-                blobs_deleted += 1
+            scur.execute(
+                """
+                UPDATE public.migration_batches
+                SET status = 'rolled_back', rolled_back_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                (target_batch_id,),
+            )
 
-        scur.execute(
-            """
-            UPDATE public.migration_records
-            SET cutover_status = 'rolled_back'
-            WHERE job_id = %s AND cutover_batch_id = %s
-            """,
-            (str(job_id), target_batch_id),
+        transition_job(staging_c, job_id=job_id, to_status="rolled_back", actor_id=actor_id, actor_role=actor_role)
+        write_enclave_audit(
+            enclave_c,
+            event_type="migration_rollback",
+            action="batch_rolled_back",
+            resource_type="migration_batch",
+            resource_id=target_batch_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            details={
+                "batch_id": target_batch_id,
+                "rows_deleted": rows_deleted,
+                "blobs_deleted": blobs_deleted,
+            },
         )
-        scur.execute(
-            """
-            UPDATE public.migration_batches
-            SET status = 'rolled_back', rolled_back_at = CURRENT_TIMESTAMP
-            WHERE id = %s
-            """,
-            (target_batch_id,),
-        )
+        enclave_c.commit()
+        staging_c.commit()
 
-    transition_job(staging_c, job_id=job_id, to_status="rolled_back", actor_id=actor_id, actor_role=actor_role)
-    write_enclave_audit(
-        enclave_c,
-        event_type="migration_rollback",
-        action="batch_rolled_back",
-        resource_type="migration_batch",
-        resource_id=target_batch_id,
-        actor_id=actor_id,
-        actor_role=actor_role,
-        details={
+        return {
             "batch_id": target_batch_id,
             "rows_deleted": rows_deleted,
+            "rows_restored": rows_restored,
             "blobs_deleted": blobs_deleted,
-        },
-    )
-    enclave_c.commit()
-    staging_c.commit()
-
-    return {
-        "batch_id": target_batch_id,
-        "rows_deleted": rows_deleted,
-        "rows_restored": rows_restored,
-        "blobs_deleted": blobs_deleted,
-    }
+        }
+    finally:
+        if acquired_here:
+            release_job_lock(staging_c, job_id)

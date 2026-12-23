@@ -288,11 +288,23 @@ def test_full_six_stage_ps_suite_lifecycle(clean_databases, caplog):
     # Rollback is now closed after Final Acceptance
     assert client.post(f"/api/jobs/{job_id}/rollback", headers=ops_h).status_code == 409
 
-    # Execute verified staging wipe
+    # Execute verified staging wipe (Phase 1 records deletion_requested; backup retention expiry is confirmed separately in Phase 2)
     r_wipe = client.post(f"/api/jobs/{job_id}/wipe?confirm_key_purged=true", headers=ops_h)
     assert r_wipe.status_code == 200
-    assert r_wipe.json()["status"] == "destruction_confirmed"
+    assert r_wipe.json()["status"] == "deletion_requested"
+    assert r_wipe.json()["key_purged"] is True
+    assert r_wipe.json()["backup_retention_expired"] is False
+    assert r_wipe.json()["destruction_confirmed"] is False
     assert r_wipe.json()["blobs_deleted"] > 0
+
+    r_confirm = client.post(
+        f"/api/jobs/{job_id}/confirm-destruction",
+        json={"confirm_key_purged": True, "confirm_backup_retention_expired": True},
+        headers=ops_h,
+    )
+    assert r_confirm.status_code == 200
+    assert r_confirm.json()["status"] == "destruction_confirmed"
+    assert r_confirm.json()["backup_retention_expired"] is True
 
     # Download PHI-free Completion Certificate PDF
     r_cert = client.get(f"/api/jobs/{job_id}/certificate.pdf", headers=clinician_h)

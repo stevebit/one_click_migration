@@ -21,6 +21,7 @@ from app.core.cds_parser import ParsedPatientChart
 from app.core.encryption import FieldEncryptor
 from app.core.normalizer import (
     is_nkda_text,
+    localize_ontario_timestamp,
     normalize_allergy_severity,
     normalize_din,
     normalize_vital_to_si,
@@ -159,11 +160,12 @@ def map_patient_chart(
     zip_member_index: dict[str, str],
     companion_loader,
     existing_patient_id: str | None = None,
+    patient_key_override: str | None = None,
 ) -> MappedPatientBundle:
     """Deterministically map a ParsedPatientChart to Northstar FHIR R4 rows with strict safety overrides."""
     settings = get_settings()
     demo = chart.demographics
-    patient_key = str(demo.get("vendor_patient_id") or Path(chart.source_file).stem)
+    patient_key = str(patient_key_override or demo.get("vendor_patient_id") or Path(chart.source_file).stem)
     safe_patient_key = sanitize_path_segment(patient_key, fallback="patient")
     patient_uuid = existing_patient_id or str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"northstar:migration:{source_system}:patient:{patient_key}")
@@ -1098,6 +1100,7 @@ def map_patient_chart(
         raw_bytes: bytes | None = None
         quarantined = False
         quarantine_reason: str | None = None
+        missing_companion_path: str | None = None
         inline_extracted_path: str | None = None
 
         if rpt.get("inline_ref") and rpt["inline_ref"] in chart.extracted_media:
@@ -1125,13 +1128,19 @@ def map_patient_chart(
                 blob_size = len(raw_bytes)
                 blob_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             else:
+                missing_companion_path = rpt["media_path"]
+                bundle.risk_score += 15
+                bundle.risk_reasons.append("missing_companion_attachment")
                 bundle.warnings.append(
                     {
                         "category": "attachments",
                         "code": "missing_companion_attachment",
-                        "severity": "warning",
+                        "severity": "blocking",
                         "source_path": f"{chart.source_file}/Reports[{idx}]",
-                        "raw_text": f"Referenced attachment not found in archive: {rpt['media_path']}",
+                        "raw_text": (
+                            f"Referenced companion attachment not found in patient folder or unambiguous "
+                            f"shared root (cross-patient fallback disabled): {rpt['media_path']}"
+                        ),
                     }
                 )
 
@@ -1222,6 +1231,9 @@ def map_patient_chart(
         if quarantined:
             doc_fhir["quarantined"] = True
             doc_fhir["quarantineReason"] = quarantine_reason
+        if missing_companion_path:
+            doc_fhir["missingCompanionAttachment"] = True
+            doc_fhir["expectedMediaPath"] = missing_companion_path
 
         report_class = (rpt.get("report_class") or "clinical-document")[:100]
         report_sub = (rpt.get("sub_class") or "")[:100] or None
@@ -1424,6 +1436,10 @@ def map_patient_chart(
         partial_note = f"Partial date: {md.raw_text}" if md and md.full_date is None and md.raw_text else None
         cdm_notes = " | ".join(p for p in (msr.get("notes"), partial_note) if p) or None
         for sub_idx, si in enumerate(si_items):
+            if si.get("warning"):
+                w = dict(si["warning"])
+                w.setdefault("source_path", f"{chart.source_file}/Measurements[{idx}]")
+                bundle.warnings.append(w)
             obs_key = (
                 f"vital:{patient_key}:{msr['source_id']}:{sub_idx}"
                 if msr.get("source_id")
@@ -1496,7 +1512,7 @@ def map_patient_chart(
         start_iso = None
         if apt_d and apt_d.full_date:
             t = apt.get("time") or "09:00"
-            start_iso = f"{apt_d.full_date.isoformat()}T{t[:5]}:00+00:00"
+            start_iso = localize_ontario_timestamp(apt_d.full_date.isoformat(), t)
         apt_fhir: dict[str, Any] = {"resourceType": "Appointment", "source": "cds_xml", "sourceSystem": source_system}
         _attach_partial_date(apt_fhir, "startDateTime", apt_d)
         if apt.get("provider") or apt.get("provider_ohip_id"):

@@ -11,6 +11,7 @@ import psycopg
 from app.config import get_settings
 from app.core.audit import write_enclave_audit, write_staging_audit
 from app.core.jobs import get_job, transition_job
+from app.core.secrets import get_secret_provider
 from app.core.upload import (
     SecurityScanError,
     StorageBackend,
@@ -71,8 +72,10 @@ def execute_staging_wipe(
 
     Excludes records/patients skipped during duplicate resolution (cutover_status = 'skipped') from
     enclave completeness checks so jobs with skipped duplicates wipe cleanly.
-    When confirm_key_purged is False (default), records status='deletion_requested' with
-    key_purged=False and confirmed_at=NULL until Phase 2 confirmation (confirm_staging_destruction).
+    Always records status='deletion_requested' with backup_retention_expired=False and
+    confirmed_at=NULL on Phase 1 wipe — key-purge confirmation and backup-retention-expiry
+    confirmation are strictly separated so a single wipe call can never certify backup retention
+    expired. Invalidates only the staging-scoped key cache (never touching live enclave clinic keys).
     """
     settings = get_settings()
     staging_storage = storage or get_storage()
@@ -289,6 +292,10 @@ def execute_staging_wipe(
     # Remove any leftover ephemeral disk scratch files for this job
     cleanup_job_scratch(job_id)
 
+    # Invalidate only the staging-scoped encryption key cache (never touching the live enclave clinic key).
+    staging_key_scope = f"staging:{clinic_meta['slug']}"
+    get_secret_provider().invalidate_staging_keys(clinic_slug=clinic_meta["slug"])
+
     # 3. Delete all staging PHI rows while preserving audit_logs, signoffs, and destruction records
     rows_deleted = 0
     with staging_c.cursor() as scur:
@@ -304,15 +311,20 @@ def execute_staging_wipe(
             scur.execute(f"DELETE FROM public.{tbl} WHERE job_id = %s", (str(job_id),))
             rows_deleted += scur.rowcount
 
-        destruction_status = "destruction_confirmed" if confirm_key_purged else "deletion_requested"
+        # Phase 1 wipe ALWAYS records deletion_requested and backup_retention_expired=False.
+        # Even if confirm_key_purged=True (operator confirmed staging key purge in Key Vault),
+        # backup retention expiry MUST be confirmed separately in Phase 2 (confirm_staging_destruction).
+        destruction_status = "deletion_requested"
         verification = {
             "warnings_verified": enclave_warnings,
             "archives_verified": enclave_archives,
             "attachments_verified": len(target_blobs),
             "remaining_staging_blobs": 0,
-            "destruction_confirmed": bool(confirm_key_purged),
+            "destruction_confirmed": False,
             "key_purged": bool(confirm_key_purged),
-            "backup_retention_expired": bool(confirm_key_purged),
+            "backup_retention_expired": False,
+            "staging_key_scope": staging_key_scope,
+            "enclave_key_untouched": True,
             "quarantined_dicom_count": quarantined_dicom_count,
             "dicom_disposition_confirmed": bool(confirm_dicom_disposition) if quarantined_dicom_count > 0 else None,
         }
@@ -320,11 +332,13 @@ def execute_staging_wipe(
             """
             INSERT INTO public.migration_destruction_records (
                 job_id, clinic_id, status, requested_by, confirmed_at,
-                blobs_deleted, rows_deleted, key_purged, verification_json
+                blobs_deleted, rows_deleted, key_purged, key_purged_at,
+                backup_retention_expired, backup_retention_expired_at,
+                staging_key_scope, verification_json
             ) VALUES (
-                %s, %s, %s, %s,
-                CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END,
-                %s, %s, %s, %s::jsonb
+                %s, %s, %s, %s, NULL,
+                %s, %s, %s, CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END,
+                false, NULL, %s, %s::jsonb
             )
             RETURNING *
             """,
@@ -333,10 +347,11 @@ def execute_staging_wipe(
                 str(job["clinic_id"]),
                 destruction_status,
                 str(actor_id) if actor_id else None,
-                confirm_key_purged,
                 blobs_deleted,
                 rows_deleted,
-                confirm_key_purged,
+                bool(confirm_key_purged),
+                bool(confirm_key_purged),
+                staging_key_scope,
                 json.dumps(verification),
             ),
         )
@@ -345,10 +360,12 @@ def execute_staging_wipe(
     transition_job(staging_c, job_id=job_id, to_status="wiped", actor_id=actor_id, actor_role=actor_role)
     audit_details = {
         "destruction_status": destruction_status,
-        "destruction_confirmed": bool(confirm_key_purged),
+        "destruction_confirmed": False,
         "blobs_deleted": blobs_deleted,
         "rows_deleted": rows_deleted,
-        "key_purged": confirm_key_purged,
+        "key_purged": bool(confirm_key_purged),
+        "backup_retention_expired": False,
+        "staging_key_scope": staging_key_scope,
         "quarantined_dicom_count": quarantined_dicom_count,
         "dicom_disposition_confirmed": bool(confirm_dicom_disposition) if quarantined_dicom_count > 0 else None,
         "warnings_verified": enclave_warnings,
@@ -392,14 +409,20 @@ def confirm_staging_destruction(
     confirm_key_purged: bool = False,
     confirm_backup_retention_expired: bool = False,
 ) -> dict[str, Any]:
-    """Phase 2 destruction confirmation: mark destruction_confirmed only after explicit key-purge & backup-expiry confirmation."""
+    """Phase 2 destruction confirmation: mark destruction_confirmed only after explicit staging-key purge
+    AND explicit backup-retention-expiry confirmation.
+
+    If staging key purge was already recorded during Phase 1 wipe (existing.key_purged is True),
+    backup-retention-expiry must still be explicitly confirmed here before destruction_confirmed is set.
+    """
     job = get_job(staging_c, job_id)
     if not job:
         raise WipeBlockedError("job_not_found")
     if job["status"] != "wiped":
         raise WipeBlockedError(f"confirm_destruction_requires_wiped_job:{job['status']}")
-    if not (confirm_key_purged and confirm_backup_retention_expired):
-        raise WipeBlockedError("explicit_key_purge_and_backup_expiry_confirmation_required")
+
+    clinic_meta = get_clinic_enclave_meta(staging_c, job["clinic_id"])
+    staging_key_scope = f"staging:{clinic_meta['slug']}"
 
     with staging_c.cursor() as scur:
         scur.execute(
@@ -417,10 +440,19 @@ def confirm_staging_destruction(
         if not existing:
             raise WipeBlockedError("destruction_record_not_found")
 
+        effective_key_purged = bool(existing["key_purged"]) or bool(confirm_key_purged)
+        if not (effective_key_purged and confirm_backup_retention_expired):
+            raise WipeBlockedError("explicit_key_purge_and_backup_expiry_confirmation_required")
+
+        # Invalidate staging-scoped key cache only (never touches live enclave clinic keys).
+        get_secret_provider().invalidate_staging_keys(clinic_slug=clinic_meta["slug"])
+
         verification = dict(existing.get("verification_json") or {})
         verification["destruction_confirmed"] = True
         verification["key_purged"] = True
         verification["backup_retention_expired"] = True
+        verification["staging_key_scope"] = existing.get("staging_key_scope") or staging_key_scope
+        verification["enclave_key_untouched"] = True
         if actor_id:
             verification["confirmed_by"] = str(actor_id)
 
@@ -429,12 +461,16 @@ def confirm_staging_destruction(
             UPDATE public.migration_destruction_records
             SET status = 'destruction_confirmed',
                 key_purged = true,
+                key_purged_at = COALESCE(key_purged_at, CURRENT_TIMESTAMP),
+                backup_retention_expired = true,
+                backup_retention_expired_at = COALESCE(backup_retention_expired_at, CURRENT_TIMESTAMP),
+                staging_key_scope = COALESCE(staging_key_scope, %s),
                 confirmed_at = COALESCE(confirmed_at, CURRENT_TIMESTAMP),
                 verification_json = %s::jsonb
             WHERE id = %s
             RETURNING *
             """,
-            (json.dumps(verification), str(existing["id"])),
+            (staging_key_scope, json.dumps(verification), str(existing["id"])),
         )
         dest_rec = dict(scur.fetchone())
 
@@ -443,6 +479,7 @@ def confirm_staging_destruction(
         "destruction_confirmed": True,
         "key_purged": True,
         "backup_retention_expired": True,
+        "staging_key_scope": dest_rec.get("staging_key_scope") or staging_key_scope,
     }
     write_staging_audit(
         staging_c,

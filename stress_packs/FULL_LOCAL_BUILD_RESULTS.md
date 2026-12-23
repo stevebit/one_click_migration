@@ -141,3 +141,30 @@ docker exec one_click_migration-clamav-1 clamconf | grep -iE "StreamMaxLength|Ma
 # Live 270.00 MiB ZIP + EICAR scan against real local clamav container (127.0.0.1:3310)
 .venv/bin/pytest -v
 ```
+
+## 11 Fresh-Eyes Blocker Fixes & Verification (23 Dec 2026, local only, HEAD 9a2f489, uncommitted)
+
+| # | Blocker | Fix | Regression tests | Result |
+|---|---|---|---|---|
+| 1 | Attachments could go to the wrong patient (attachments.py) | Cross-patient basename fallback removed; missing companion file raises a blocking warning instead | test_blockers_pass1.py: test_fix1_* (2) | PASS |
+| 2 | Duplicate patient keys overwrote each other (pipeline.py) | Same-stem XMLs, duplicate vendor IDs and colliding Bulk PDF names are disambiguated with blocking warnings; never merge/overwrite | test_fix2_* (3) | PASS |
+| 3 | Only last upload per file role kept (pipeline.py) | All files per role are processed (e.g. per-provider appointment CSVs) | test_fix3_* (1) | PASS |
+| 4 | Plain Resolve bypassed duplicate-patient warnings (main.py) | api_resolve_warning locks the row, rejects duplicate-patient codes with 409 duplicate_warning_requires_duplicate_resolution, status-gated; UI shows Skip Duplicate / Keep Separate badge | test_blockers_pass2.py: test_fix4_* (2) | PASS |
+| 5 | Rollback could race a live cutover (cutover_writer.py) | rollback_batch takes the per-job advisory lock + SELECT FOR UPDATE, rejects cutting_over/accepted/wiped; cutting_over -> rolled_back transition removed; API maps to 409 | test_fix5_* (2) | PASS |
+| 6 | Rollback safety ignored physician-approved records; arrays stringified | Clinician-edit check covers physician_approved*/review/signed fields; TEXT[]/ARRAY columns preserved as native lists on cutover and restore | test_fix6_* (2) | PASS |
+| 7 | Ontario appointment times stamped as UTC | Local times localized to America/Toronto (EST/EDT) before UTC conversion | test_fix7_* (1) | PASS |
+| 8 | Vitals relabelled without unit conversion | Known units converted; unknown/missing units never relabelled and emit a warning | test_fix8_* (2) | PASS |
+| 9 | SAS upload uncapped and writable after scan; no hash re-verify | SAS TTL capped at API/service/backend; complete seals blob to immutable path; SHA-256 re-verified in scan, pipeline and cutover | test_blockers_pass3.py: test_fix9_* (3) | PASS |
+| 10 | One key for staging and enclave; single wipe expired backup retention | Separate staging and enclave keys (local + Key Vault, Alembic 0003_staging_key_separation); staging key purge preserves enclave PHI; single wipe cannot certify backup retention expired | test_fix10_* (3) | PASS |
+| 11 | GitHub CI red (98/103) | ci.yml provisions ClamAV, both Postgres services, least-privilege roles, Alembic upgrade, enclave schema | test_fix11_* (1) | PASS |
+
+### Independent QA after fixes (Docker rebuilt with docker compose up -d --build)
+- pytest default local: 125 passed, 0 failed
+- pytest with exact ci.yml env vars: 125 passed, 0 failed
+- Containers: clamav, staging-db, enclave-db healthy; web, worker, azurite running
+- /ready: HTTP 200
+- SHA-256 parity of app/ and alembic/ (62 files) host vs web vs worker: 0 mismatches
+- Alembic: 0003_staging_key_separation (head)
+- TRUNCATE public.audit_logs refused on staging-db and enclave-db ("audit_logs is append-only; UPDATE, DELETE, and TRUNCATE are prohibited")
+- .github/workflows/ci.yml: valid YAML (yaml.safe_load OK)
+- git HEAD 9a2f489 = origin/main; nothing committed or pushed; no Azure or northstar-backend changes

@@ -102,6 +102,12 @@ There is no blind-index column. Health-card lookup today uses plaintext indexes,
 
 Widening the phone columns, adding a blind index, and adding provenance columns are enclave changes. This service does not run that DDL.
 
+### Staging vs Enclave Key Separation & Stage 6 Cryptographic Erasure
+
+Staging tables (`migration_patients`, `migration_records`, `migration_warnings`, `migration_prior_versions`, `migration_ai_suggestions`) and encrypted staging blobs (`raw_xml/*.xml.enc`) are encrypted under a **staging-scoped key** (`staging-field-encryption-key` / `STAGING_FIELD_ENCRYPTION_KEY`, derived locally with domain separation if unset in `APP_ENV=local`). Live enclave PHI (`fhir_patients.health_card_number`, `fhir_patients.phone*`, `fhir_patients.emergency_contact_*`, and `enclave.migration_warnings.encrypted_raw_text`) is encrypted under the clinic's **enclave key** (`field-encryption-key` / `FIELD_ENCRYPTION_KEY`).
+
+At cutover, staging `migration_warnings` are decrypted with the staging key and re-encrypted under the enclave clinic key before insertion into `enclave.migration_warnings`. In Stage 6, purging the staging-scoped key never impacts live enclave data. Phase 1 wipe (`POST /api/jobs/{id}/wipe`) always records `status = 'deletion_requested'` with `backup_retention_expired = false`; Phase 2 (`POST /api/jobs/{id}/confirm-destruction`) requires separate explicit confirmation of both staging-key purge and backup-retention expiry before transitioning to `destruction_confirmed`.
+
 ## Columns the enclave must add before a pilot
 
 Add these on every table the importer inserts into:
