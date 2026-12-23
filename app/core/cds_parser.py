@@ -14,7 +14,12 @@ from typing import Any
 from lxml import etree
 
 from app.config import get_settings
-from app.core.attachments import ExtractedMedia, extract_inline_base64_media
+from app.core.attachments import (
+    _MEDIA_END_RE,
+    _MEDIA_START_RE,
+    ExtractedMedia,
+    extract_inline_base64_media,
+)
 from app.core.normalizer import sanitize_xml_bytes
 from app.core.upload import StorageBackend, sanitize_path_segment
 
@@ -1269,3 +1274,76 @@ def parse_cds_patient_xml(
         "structural": structural_items,
     }
     return chart
+
+
+def _strip_inline_media_payloads(xml_bytes: bytes) -> bytes:
+    """Replace inline <Media>...</Media> payloads with empty markers for lightweight pre-scanning."""
+    out = bytearray()
+    pos = 0
+    while True:
+        start_match = _MEDIA_START_RE.search(xml_bytes, pos)
+        if not start_match:
+            out.extend(xml_bytes[pos:])
+            break
+        out.extend(xml_bytes[pos : start_match.start()])
+        end_match = _MEDIA_END_RE.search(xml_bytes, start_match.end())
+        if not end_match:
+            out.extend(xml_bytes[start_match.start() :])
+            break
+        out.extend(b"<Media/>")
+        pos = end_match.end()
+    return bytes(out)
+
+
+def prescan_cds_patient_companions(
+    raw_xml: bytes,
+    *,
+    source_file: str,
+) -> tuple[str, list[str]] | None:
+    """Lightweight single-XML pre-scan returning (base_patient_key, media_paths) without persisting media.
+
+    Returns None on unsafe, multi-patient, or malformed XML so the main pipeline pass handles errors
+    and job status transitions identically.
+    """
+    if _DTD_OR_ENTITY_RE.search(raw_xml):
+        return None
+    stripped = _strip_inline_media_payloads(raw_xml)
+    cleaned, _ = sanitize_xml_bytes(stripped)
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+        huge_tree=False,
+    )
+    try:
+        root = etree.fromstring(cleaned, parser=parser)
+    except etree.XMLSyntaxError:
+        return None
+
+    patient_records = [
+        el for el in root.iter() if isinstance(el.tag, str) and _local(el.tag) == "PatientRecord"
+    ]
+    if len(patient_records) != 1:
+        return None
+
+    patient_el = patient_records[0]
+    vendor_id: str | None = None
+    media_paths: list[str] = []
+    for section in patient_el:
+        if not isinstance(section.tag, str):
+            continue
+        sname = _local(section.tag)
+        if sname == "Demographics" and vendor_id is None:
+            vendor_id = _child_text(section, "UniqueVendorIdSequence")
+        elif sname == "Reports":
+            content_el = _find_child(section, "Content")
+            mp = (
+                (_child_text(content_el, "MediaPath", "FilePath") if content_el is not None else None)
+                or _child_text(section, "FilePath", "MediaPath")
+            )
+            if mp:
+                media_paths.append(mp)
+
+    base_patient_key = str(vendor_id or Path(source_file).stem)
+    return base_patient_key, media_paths

@@ -14,6 +14,7 @@ from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
@@ -94,6 +95,12 @@ app = FastAPI(
     description="Standalone multi-EMR migration service built to PHIPA requirements.",
 )
 
+app.mount(
+    "/static",
+    StaticFiles(directory=str(Path(__file__).resolve().parent / "static")),
+    name="static",
+)
+
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 REDACTED_PHI_PLACEHOLDER = "[Redacted — clinical role required]"
 
@@ -117,7 +124,7 @@ async def security_and_phi_headers_middleware(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Content-Security-Policy", _CSP_HEADER)
-    if request.url.path not in {"/health", "/ready"}:
+    if request.url.path not in {"/health", "/ready"} and not request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
         response.headers["Pragma"] = "no-cache"
     if settings.app_env != "local":

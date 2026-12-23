@@ -172,11 +172,14 @@ def run_cutover_preflight(
     if not expected_enclave_id:
         raise PreflightError("clinic_enclave_identifier_missing")
 
-    # 2. Verify active enclave & per-job staging encryption keys round-trip and are strictly distinct
+    # 2. Verify active enclave & per-job staging encryption keys round-trip and are strictly distinct.
+    #    Preflight is strictly read-only: pass read_only=True so a missing per-job key is never created
+    #    as a side effect of running preflight.
     stg_encryptor = staging_encryptor or FieldEncryptor.for_staging(
         clinic_slug=clinic_meta["slug"],
         job_id=job_id,
         allow_legacy_fallback=True,
+        read_only=True,
         conn=staging_c,
     )
     try:
@@ -187,9 +190,13 @@ def run_cutover_preflight(
     probe = encryptor.encrypt_str("preflight-probe")
     if not probe or encryptor.decrypt_str(probe) != "preflight-probe":
         raise PreflightError("encryption_key_check_failed")
-    stg_probe = stg_encryptor.encrypt_str("staging-preflight-probe")
-    if not stg_probe or stg_encryptor.decrypt_str(stg_probe) != "staging-preflight-probe":
-        raise PreflightError("staging_encryption_key_check_failed")
+    if getattr(stg_encryptor, "_read_only", False):
+        if not stg_encryptor.verify_key_roundtrip():
+            raise PreflightError("staging_encryption_key_check_failed")
+    else:
+        stg_probe = stg_encryptor.encrypt_str("staging-preflight-probe")
+        if not stg_probe or stg_encryptor.decrypt_str(stg_probe) != "staging-preflight-probe":
+            raise PreflightError("staging_encryption_key_check_failed")
 
     # 3. Compare live enclave schema with pinned subset + required overlay; refuse on ANY mismatch
     with enclave_c.cursor() as cur:

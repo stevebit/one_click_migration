@@ -397,7 +397,8 @@ def test_m2_shared_companion_blocked_for_second_patient_but_allowed_twice_for_sa
     clinic_id, clinician = _seed_clinician("qa7-m2", "dr.qa7.m2@clinic.test")
     storage = LocalFSStorageBackend(str(tmp_path))
 
-    # Patient A references lab.pdf TWICE (same patient -> both allowed)
+    # Patient A references own_only.pdf TWICE (same patient -> both allowed)
+    # AND references shared lab.pdf which Patient B also references (both A and B blocked symmetrically)
     xml_a = _patient_xml(
         vendor_id="M2-PAT-A",
         first="Alex",
@@ -409,11 +410,19 @@ def test_m2_shared_companion_blocked_for_second_patient_but_allowed_twice_for_sa
           <Class>Lab</Class>
           <Format>Binary</Format>
           <FileExtensionAndVersion>pdf</FileExtensionAndVersion>
-          <Content><FilePath>lab.pdf</FilePath></Content>
+          <Content><FilePath>own_only.pdf</FilePath></Content>
           <EventDateTime><cdsd:FullDate>2026-02-10</cdsd:FullDate></EventDateTime>
         </Reports>
         <Reports>
           <ReportID>R-A2</ReportID>
+          <Class>Lab</Class>
+          <Format>Binary</Format>
+          <FileExtensionAndVersion>pdf</FileExtensionAndVersion>
+          <Content><FilePath>own_only.pdf</FilePath></Content>
+          <EventDateTime><cdsd:FullDate>2026-02-11</cdsd:FullDate></EventDateTime>
+        </Reports>
+        <Reports>
+          <ReportID>R-A-SHARED</ReportID>
           <Class>Lab</Class>
           <Format>Binary</Format>
           <FileExtensionAndVersion>pdf</FileExtensionAndVersion>
@@ -422,7 +431,7 @@ def test_m2_shared_companion_blocked_for_second_patient_but_allowed_twice_for_sa
         </Reports>
         """,
     )
-    # Patient B references the SAME Export/Attachments/lab.pdf (different patient -> blocked + warning)
+    # Patient B references the SAME Export/Attachments/lab.pdf (different patient -> blocked symmetrically)
     xml_b = _patient_xml(
         vendor_id="M2-PAT-B",
         first="Blake",
@@ -443,6 +452,7 @@ def test_m2_shared_companion_blocked_for_second_patient_but_allowed_twice_for_sa
         {
             "Export/a.xml": xml_a,
             "Export/b.xml": xml_b,
+            "Export/Attachments/own_only.pdf": SYNTHETIC_PDF,
             "Export/Attachments/lab.pdf": SYNTHETIC_PDF,
         }
     )
@@ -477,7 +487,7 @@ def test_m2_shared_companion_blocked_for_second_patient_but_allowed_twice_for_sa
             actor_role=clinician.role,
             storage=storage,
         )
-        assert report["warning_counts"].get("shared_companion_multiple_patients") == 1
+        assert report["warning_counts"].get("shared_companion_multiple_patients") == 2
 
         stg_enc = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=job["id"])
         with sconn.cursor() as cur:
@@ -504,28 +514,43 @@ def test_m2_shared_companion_blocked_for_second_patient_but_allowed_twice_for_sa
             )
             shared_warns = cur.fetchall()
 
-        pat_a_docs = [
+        pat_a_own_docs = [
             r
             for r in doc_rows
-            if r["source_patient_key"] == "M2-PAT-A" and r["source_record_key"].startswith("document:")
+            if r["source_patient_key"] == "M2-PAT-A"
+            and r["source_record_key"] in {"document:M2-PAT-A:R-A1", "document:M2-PAT-A:R-A2"}
+        ]
+        pat_a_shared_docs = [
+            r
+            for r in doc_rows
+            if r["source_patient_key"] == "M2-PAT-A"
+            and r["source_record_key"] == "document:M2-PAT-A:R-A-SHARED"
         ]
         pat_b_docs = [
             r
             for r in doc_rows
             if r["source_patient_key"] == "M2-PAT-B" and r["source_record_key"].startswith("document:")
         ]
-        assert len(pat_a_docs) == 2
-        assert all(r["blob_staging_path"] is not None for r in pat_a_docs)
+        assert len(pat_a_own_docs) == 2
+        assert all(r["blob_staging_path"] is not None for r in pat_a_own_docs)
+
+        assert len(pat_a_shared_docs) == 1
+        assert pat_a_shared_docs[0]["blob_staging_path"] is None
+        a_shared_row = stg_enc.decrypt_json(pat_a_shared_docs[0]["encrypted_row_json"])
+        assert a_shared_row["content_url"] is None
+        assert a_shared_row["fhir_resource"].get("sharedCompanionConflict") is True
+        assert a_shared_row["fhir_resource"].get("missingCompanionAttachment") is True
 
         assert len(pat_b_docs) == 1
         assert pat_b_docs[0]["blob_staging_path"] is None
         b_row = stg_enc.decrypt_json(pat_b_docs[0]["encrypted_row_json"])
         assert b_row["content_url"] is None
         assert b_row["fhir_resource"].get("sharedCompanionConflict") is True
+        assert b_row["fhir_resource"].get("missingCompanionAttachment") is True
 
-        assert len(shared_warns) == 1
-        assert shared_warns[0]["source_patient_key"] == "M2-PAT-B"
-        assert shared_warns[0]["severity"] == "blocking"
+        assert len(shared_warns) == 2
+        assert {w["source_patient_key"] for w in shared_warns} == {"M2-PAT-A", "M2-PAT-B"}
+        assert all(w["severity"] == "blocking" for w in shared_warns)
 
 
 # ===========================================================================

@@ -1,49 +1,51 @@
 {% extends "base.html" %}
-{% block title %}Migration Portal — Northstar{% endblock %}
+{% block title %}Clinic Migration Portal — Northstar Medical{% endblock %}
 {% block content %}
 <div class="notice">
   <strong>Guided Drop-Your-Export Workflow:</strong> Upload clinic-initiated exports (OntarioMD CDS 5.1/5.2 XML + supplemental CSV/TXT or Bulk PDF archive). "One-click" applies to the post-sign-off cutover step into the clinic's dedicated Northstar enclave.
 </div>
 
 {% if not user %}
-<div class="card" style="max-width: 460px;">
+<div class="card" style="max-width: 480px; margin-left: auto; margin-right: auto;">
+  <span class="eyebrow">Clinic Access</span>
   <h2>Sign In (Named Account Required)</h2>
-  <p style="font-size: 13px; color: #475569;">Local demo accounts (after running seed): <code>dr.demo@clinic.test</code> / <code>DemoPassword123!</code></p>
+  <p class="muted-text" style="margin-top: 0; margin-bottom: 16px;">Local demo accounts (after running seed): <code>dr.demo@clinic.test</code> / <code>DemoPassword123!</code></p>
   <form id="login-form" onsubmit="handleLogin(event)">
-    <div style="margin-bottom: 10px;">
-      <label style="display:block; font-size:12px; margin-bottom:4px;">Email</label>
-      <input type="email" id="login-email" value="dr.demo@clinic.test" required style="width: 100%; box-sizing: border-box;" />
+    <div class="form-field">
+      <label class="form-label" for="login-email">Email</label>
+      <input type="email" id="login-email" value="dr.demo@clinic.test" required style="width: 100%;" />
     </div>
-    <div style="margin-bottom: 12px;">
-      <label style="display:block; font-size:12px; margin-bottom:4px;">Password</label>
-      <input type="password" id="login-password" value="DemoPassword123!" required style="width: 100%; box-sizing: border-box;" />
+    <div class="form-field">
+      <label class="form-label" for="login-password">Password</label>
+      <input type="password" id="login-password" value="DemoPassword123!" required style="width: 100%;" />
     </div>
-    <button type="submit" class="btn btn-primary">Sign In</button>
+    <button type="submit" class="btn btn-primary" style="width: 100%;">Sign In</button>
   </form>
 </div>
 {% else %}
 <div class="grid-2">
   <div class="card">
+    <span class="eyebrow">New Migration</span>
     <h2>Start New Migration Job</h2>
     <form id="create-job-form" onsubmit="handleCreateJob(event)">
-      <div style="margin-bottom: 10px;">
-        <label style="display:block; font-size:12px; margin-bottom:4px;">Clinic</label>
+      <div class="form-field">
+        <label class="form-label" for="job-clinic">Clinic</label>
         <select id="job-clinic" required style="width: 100%;">
           {% for c in clinics %}
           <option value="{{ c.id }}">{{ c.name }} ({{ c.slug }})</option>
           {% endfor %}
         </select>
       </div>
-      <div style="margin-bottom: 10px;">
-        <label style="display:block; font-size:12px; margin-bottom:4px;">Source EMR Adapter</label>
+      <div class="form-field">
+        <label class="form-label" for="job-adapter">Source EMR Adapter</label>
         <select id="job-adapter" style="width: 100%;">
           {% for a in adapters %}
           <option value="{{ a.name }}">{{ a.display_name }} ({{ a.name }})</option>
           {% endfor %}
         </select>
       </div>
-      <div style="margin-bottom: 12px;">
-        <label style="display:block; font-size:12px; margin-bottom:4px;">Migration Mode</label>
+      <div class="form-field">
+        <label class="form-label" for="job-mode">Migration Mode</label>
         <select id="job-mode" style="width: 100%;">
           <option value="initial">Initial Full Migration</option>
           <option value="delta">Delta Cutover Upsert</option>
@@ -55,48 +57,54 @@
   </div>
 
   <div class="card">
+    <span class="eyebrow">Activity</span>
     <h2>Recent Migration Jobs ({{ jobs|length }})</h2>
     {% if jobs %}
-    <table>
-      <thead>
-        <tr><th>Job</th><th>Adapter</th><th>Mode</th><th>Status</th><th></th></tr>
-      </thead>
-      <tbody>
-        {% for j in jobs %}
-        <tr>
-          <td><code>{{ j.id|string|truncate(10, True, '') }}</code></td>
-          <td>{{ j.adapter_name }}</td>
-          <td>{{ j.mode }}</td>
-          <td><span class="badge">{{ j.status }}</span></td>
-          <td><a class="btn btn-secondary" style="padding:4px 8px;" href="/ui/jobs/{{ j.id }}">Open</a></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Job</th><th>Adapter</th><th>Mode</th><th>Status</th><th></th></tr>
+        </thead>
+        <tbody>
+          {% for j in jobs %}
+          <tr>
+            <td><code>{{ j.id|string|truncate(10, True, '') }}</code></td>
+            <td>{{ j.adapter_name }}</td>
+            <td>{{ j.mode }}</td>
+            <td><span class="badge {% if j.status in ['cut_over','accepted','wiped'] %}badge-ok{% elif j.status in ['failed','rejected'] %}badge-block{% else %}badge-warn{% endif %}">{{ j.status }}</span></td>
+            <td><a class="btn btn-secondary btn-sm" href="/ui/jobs/{{ j.id }}">Open</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
     {% else %}
-    <p style="font-size:13px; color:#64748b;">No jobs yet. Create one on the left.</p>
+    <p class="muted-text">No jobs yet. Create one on the left.</p>
     {% endif %}
   </div>
 </div>
 {% endif %}
 
 <div class="card">
+  <span class="eyebrow">Ontario EMR Coverage</span>
   <h2>Supported Ontario EMR Adapters</h2>
-  <table>
-    <thead>
-      <tr><th>Adapter</th><th>EMR Platform</th><th>Source System</th><th>Ontario Coverage</th></tr>
-    </thead>
-    <tbody>
-      {% for a in adapters %}
-      <tr>
-        <td><code>{{ a.name }}</code></td>
-        <td>{{ a.display_name }}</td>
-        <td><code>{{ a.source_system }}</code></td>
-        <td>{{ a.market_share_note }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Adapter</th><th>EMR Platform</th><th>Source System</th><th>Ontario Coverage</th></tr>
+      </thead>
+      <tbody>
+        {% for a in adapters %}
+        <tr>
+          <td><code>{{ a.name }}</code></td>
+          <td><strong>{{ a.display_name }}</strong></td>
+          <td><code>{{ a.source_system }}</code></td>
+          <td>{{ a.market_share_note }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 
 <script>

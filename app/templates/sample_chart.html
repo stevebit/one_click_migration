@@ -2,20 +2,27 @@
 {% block title %}Sample Chart Review — {{ patient.source_patient_key }}{% endblock %}
 {% block content %}
 <div class="card">
-  <a href="/ui/jobs/{{ job.id }}">&larr; Back to Job</a>
-  <h2>Side-by-Side Clinician Validation: <code>{{ patient.source_patient_key }}</code></h2>
-  <p>Risk Reasons: <code>{{ patient.risk_reasons }}</code> · Dedup: <strong>{{ patient.dedup_status }}</strong> · Archive: <strong>{{ patient.archive_source }}</strong></p>
+  <a href="/ui/jobs/{{ job.id }}" class="back-link">&larr; Back to Job</a>
+  <span class="eyebrow">Side-by-Side Clinical Validation</span>
+  <h2 style="margin-bottom: 8px;">Side-by-Side Clinician Validation: <code>{{ patient.source_patient_key }}</code></h2>
+  <p style="margin: 0; font-size: 14px;">
+    Risk Reasons: <code>{{ patient.risk_reasons }}</code> ·
+    Dedup: <strong>{{ patient.dedup_status }}</strong> ·
+    Archive: <strong>{{ patient.archive_source }}</strong>
+  </p>
 </div>
 
 <div class="grid-2">
   <div class="card">
+    <span class="eyebrow">Source Record</span>
     <h3>Source Export (Raw CDS XML)</h3>
     <pre>{{ raw_xml }}</pre>
   </div>
   <div class="card">
+    <span class="eyebrow">Mapped Target</span>
     <h3>Mapped Northstar FHIR R4 Records ({{ records|length }})</h3>
     {% for r in records %}
-      <div style="margin-bottom: 10px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px;">
+      <div class="record-item">
         <strong>{{ r.table }}</strong> <code style="font-size: 12px;">{{ r.key }}</code>
         <pre style="max-height: 180px;">{{ r.row }}</pre>
       </div>
@@ -24,23 +31,26 @@
 </div>
 
 <div class="card">
+  <span class="eyebrow">Zero-Drop Audit</span>
   <h3>Zero-Drop Warnings &amp; Unmapped Elements ({{ warnings|length }})</h3>
-  <table>
-    <thead>
-      <tr><th>Category</th><th>Code</th><th>Severity</th><th>Source Path</th><th>Preserved Raw Text</th><th>Resolved</th></tr>
-    </thead>
-    <tbody>
-      {% for w in warnings %}
-      <tr>
-        <td>{{ w.category }}</td>
-        <td><code>{{ w.code }}</code></td>
-        <td><span class="badge {% if w.severity == 'blocking' %}badge-block{% else %}badge-warn{% endif %}">{{ w.severity }}</span></td>
-        <td><code>{{ w.source_path }}</code></td>
-        <td>{{ w.raw_text }}</td>
-        <td>{{ w.resolved }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Category</th><th>Code</th><th>Severity</th><th>Source Path</th><th>Preserved Raw Text</th><th>Resolved</th></tr>
+      </thead>
+      <tbody>
+        {% for w in warnings %}
+        <tr>
+          <td>{{ w.category }}</td>
+          <td><code>{{ w.code }}</code></td>
+          <td><span class="badge {% if w.severity == 'blocking' %}badge-block{% else %}badge-warn{% endif %}">{{ w.severity }}</span></td>
+          <td><code>{{ w.source_path }}</code></td>
+          <td>{{ w.raw_text }}</td>
+          <td>{% if w.resolved %}<span class="badge badge-ok">Resolved</span>{% else %}<span class="badge">Open</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </div>
 {% endblock %}

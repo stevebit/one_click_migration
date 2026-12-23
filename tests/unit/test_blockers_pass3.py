@@ -11,6 +11,7 @@ import io
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -595,11 +596,15 @@ def test_fix10_e2e_staging_key_purge_preserves_live_enclave_phi_and_warnings(
                 storage=staging_store, enclave_storage=enclave_store, confirm_key_purged=True,
             )
 
-            # Simulate purging/rotating the staging key after Stage 6
+            # Simulate purging/rotating the staging key after Stage 6 + restart (fresh provider cache):
+            # the wiped job's staging key MUST fail closed durably, and any new/rotated staging key
+            # cannot decrypt the old staging backup ciphertexts.
             monkeypatch.setenv("STAGING_FIELD_ENCRYPTION_KEY", "rotated-new-staging-key-v2-32-byt!")
             reset_settings_cache()
             reset_secret_provider_cache()
-            new_staging_enc = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=job["id"])
+            with pytest.raises(SecretProviderError, match="staging_job_key_purged"):
+                FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=job["id"])
+            new_staging_enc = FieldEncryptor.for_staging_clinic_id(sconn, clinic_id, job_id=uuid4())
             live_enclave_enc = FieldEncryptor.for_clinic_id(sconn, clinic_id)
 
             # Old staging backup ciphertexts are permanently undecryptable with new staging key OR enclave key

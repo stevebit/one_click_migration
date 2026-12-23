@@ -164,6 +164,8 @@ def map_patient_chart(
     existing_patient_id: str | None = None,
     patient_key_override: str | None = None,
     claimed_companions: dict[str, str] | None = None,
+    conflicted_companions: set[str] | frozenset[str] | None = None,
+    other_patient_ids: set[str] | frozenset[str] | None = None,
 ) -> MappedPatientBundle:
     """Deterministically map a ParsedPatientChart to Northstar FHIR R4 rows with strict safety overrides."""
     settings = get_settings()
@@ -1126,14 +1128,21 @@ def map_patient_chart(
                 patient_key,
                 source_dir=source_dir if source_dir != "." else None,
                 source_stem=Path(chart.source_file).stem,
+                other_patient_ids=other_patient_ids,
             )
             if resolved:
+                is_conflicted = bool(conflicted_companions and resolved in conflicted_companions)
                 prior_owner = claimed_companions.get(resolved) if claimed_companions is not None else None
-                if prior_owner is not None and prior_owner != patient_key:
+                if is_conflicted or (prior_owner is not None and prior_owner != patient_key):
                     shared_companion_conflict = True
                     missing_companion_path = rpt["media_path"]
                     bundle.risk_score += 20
                     bundle.risk_reasons.append("shared_companion_multiple_patients")
+                    conflict_detail = (
+                        f"is referenced by multiple distinct patients"
+                        if is_conflicted
+                        else f"was already claimed by another patient (key={prior_owner})"
+                    )
                     bundle.warnings.append(
                         {
                             "category": "attachments",
@@ -1142,9 +1151,8 @@ def map_patient_chart(
                             "source_path": f"{chart.source_file}/Reports[{idx}]",
                             "raw_text": (
                                 f"Companion attachment '{resolved}' (referenced as '{rpt['media_path']}') "
-                                f"was already claimed by another patient (key={prior_owner}); refused to "
-                                f"attach to patient '{patient_key}' to prevent cross-patient leakage. "
-                                f"Requires clinician review."
+                                f"{conflict_detail}; refused to attach to patient '{patient_key}' to "
+                                f"prevent cross-patient leakage. Requires clinician review."
                             ),
                         }
                     )

@@ -20,7 +20,12 @@ from app.config import get_settings
 from app.core.archive import GENERATED_ARCHIVE_DISCLAIMER, generate_legacy_chart_pdf
 from app.core.attachments import resolve_companion_file, validate_attachment_bytes
 from app.core.audit import write_staging_audit
-from app.core.cds_parser import MultiPatientXMLError, UnsafeXMLError, parse_cds_patient_xml
+from app.core.cds_parser import (
+    MultiPatientXMLError,
+    UnsafeXMLError,
+    parse_cds_patient_xml,
+    prescan_cds_patient_companions,
+)
 from app.core.cutover_writer import PreflightError
 from app.core.deduplicator import IntraJobPatientIndex, match_patient_in_enclave
 from app.core.encryption import FieldEncryptor
@@ -707,6 +712,58 @@ def _run_dry_run_pipeline_locked(
                     referenced_companions: set[str] = set()
                     claimed_companions: dict[str, str] = {}
 
+                    # Lightweight streaming pre-scan (one XML at a time; never holds all XMLs in RAM)
+                    # to collect all patient identifiers and detect any companion file or clinic chart PDF
+                    # referenced by more than one distinct patient so all conflicting patients are flagged
+                    # symmetrically (never silently awarding an ambiguous shared file to the first patient).
+                    prescan_entries: list[tuple[str, str, str | None, str, list[str]]] = []
+                    all_patient_ids: set[str] = set()
+                    for member in xml_members:
+                        stem = Path(member.filename).stem
+                        if stem:
+                            all_patient_ids.add(stem)
+                        scanned = prescan_cds_patient_companions(
+                            zf.read(member), source_file=member.filename
+                        )
+                        if scanned is None:
+                            continue
+                        p_key, p_media_paths = scanned
+                        if p_key:
+                            all_patient_ids.add(p_key)
+                        mdir = str(Path(member.filename).parent)
+                        prescan_entries.append(
+                            (member.filename, p_key, mdir if mdir != "." else None, stem, p_media_paths)
+                        )
+
+                    companion_owners: dict[str, set[str]] = {}
+                    for fname, p_key, mdir_opt, stem, p_media_paths in prescan_entries:
+                        other_ids = all_patient_ids - {p_key, stem}
+                        for mp in p_media_paths:
+                            res_mp = resolve_companion_file(
+                                mp,
+                                zip_member_index,
+                                p_key,
+                                source_dir=mdir_opt,
+                                source_stem=stem,
+                                other_patient_ids=other_ids,
+                            )
+                            if res_mp:
+                                companion_owners.setdefault(res_mp, set()).add(fname)
+                        res_chart_pdf = resolve_companion_file(
+                            f"{p_key}_chart.pdf",
+                            zip_member_index,
+                            patient_id=p_key,
+                            source_dir=mdir_opt,
+                            source_stem=stem,
+                            other_patient_ids=other_ids,
+                        )
+                        if res_chart_pdf:
+                            companion_owners.setdefault(res_chart_pdf, set()).add(fname)
+
+                    conflicted_companions: set[str] = {
+                        member_name for member_name, owners in companion_owners.items() if len(owners) > 1
+                    }
+
                     # Stage 2 & 3: Stream one patient XML at a time (never hold entire clinic in RAM)
                     for member in xml_members:
                         source_file_ref = (
@@ -908,6 +965,8 @@ def _run_dry_run_pipeline_locked(
                             else None
                         )
 
+                        member_stem = Path(member.filename).stem
+                        other_ids_for_patient = all_patient_ids - {base_patient_key, effective_patient_key, member_stem}
                         bundle = map_patient_chart(
                             chart,
                             job_id=str(job_id),
@@ -919,6 +978,8 @@ def _run_dry_run_pipeline_locked(
                             existing_patient_id=existing_uuid,
                             patient_key_override=effective_patient_key if colliding_prior is not None else None,
                             claimed_companions=claimed_companions,
+                            conflicted_companions=conflicted_companions,
+                            other_patient_ids=other_ids_for_patient,
                         )
                         referenced_companions.update(bundle.referenced_companions)
                         seen_patient_keys.add(bundle.patient_key)
@@ -1010,16 +1071,33 @@ def _run_dry_run_pipeline_locked(
                             zip_member_index,
                             patient_id=base_patient_key,
                             source_dir=member_dir_opt,
-                            source_stem=Path(member.filename).stem,
+                            source_stem=member_stem,
+                            other_patient_ids=other_ids_for_patient,
                         )
                         if clinic_pdf_member and (
-                            clinic_pdf_member in referenced_companions
+                            clinic_pdf_member in conflicted_companions
                             or (
                                 clinic_pdf_member in claimed_companions
                                 and claimed_companions[clinic_pdf_member] != bundle.patient_key
                             )
                         ):
-                            # Never share a single clinic chart PDF across two colliding patients
+                            # Never share or silently drop a colliding clinic chart PDF across patients
+                            bundle.risk_score += 20
+                            bundle.risk_reasons.append("shared_companion_multiple_patients")
+                            bundle.warnings.append(
+                                {
+                                    "category": "attachments",
+                                    "code": "shared_companion_multiple_patients",
+                                    "severity": "blocking",
+                                    "source_path": source_file_ref,
+                                    "raw_text": (
+                                        f"Clinic chart PDF '{clinic_pdf_member}' collided with another patient's "
+                                        f"attachment or chart PDF reference; refused to attach to patient "
+                                        f"'{bundle.patient_key}' and fell back to generated legacy chart archive. "
+                                        f"Requires clinician review."
+                                    ),
+                                }
+                            )
                             clinic_pdf_member = None
                         if clinic_pdf_member:
                             referenced_companions.add(clinic_pdf_member)

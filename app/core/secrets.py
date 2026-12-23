@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import hmac
 import os
@@ -12,10 +13,74 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from functools import lru_cache
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
 from uuid import UUID
 
 from app.config import get_settings
+
+_AZURE_SECRET_CREATION_LOCKS_GUARD = threading.Lock()
+_AZURE_SECRET_CREATION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_process_secret_creation_lock(vault_url: str, secret_name: str) -> threading.Lock:
+    key = (vault_url, secret_name)
+    with _AZURE_SECRET_CREATION_LOCKS_GUARD:
+        lock = _AZURE_SECRET_CREATION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _AZURE_SECRET_CREATION_LOCKS[key] = lock
+        return lock
+
+
+def _secret_advisory_lock_key(vault_url: str, secret_name: str) -> int:
+    digest = hashlib.sha256(f"northstar:kv_secret_create:{vault_url}:{secret_name}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+@contextmanager
+def _secret_creation_lock(vault_url: str, secret_name: str, *, conn: Any | None = None) -> Iterator[None]:
+    """Serialize per-job Key Vault secret creation across threads and processes.
+
+    Always holds a process-local lock keyed by (vault_url, secret_name), and also acquires a
+    PostgreSQL session advisory lock on the staging DB when available (falling back cleanly to
+    process-local locking if no DB is configured/reachable).
+    """
+    proc_lock = _get_process_secret_creation_lock(vault_url, secret_name)
+    with proc_lock:
+        lock_key = _secret_advisory_lock_key(vault_url, secret_name)
+        db_cm = None
+        db_conn = conn
+        advisory_acquired = False
+        try:
+            if db_conn is None:
+                try:
+                    from app.db.session import staging_conn
+
+                    db_cm = staging_conn()
+                    db_conn = db_cm.__enter__()
+                except Exception:
+                    db_cm = None
+                    db_conn = None
+            if db_conn is not None:
+                try:
+                    with db_conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+                    advisory_acquired = True
+                except Exception:
+                    advisory_acquired = False
+            yield
+        finally:
+            if advisory_acquired and db_conn is not None:
+                try:
+                    with db_conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+                except Exception:
+                    pass
+            if db_cm is not None:
+                try:
+                    db_cm.__exit__(None, None, None)
+                except Exception:
+                    pass
 
 
 class SecretProviderError(RuntimeError):
@@ -232,6 +297,8 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
                 cached = self._active_job_keys.get(cache_id)
                 if cached is not None:
                     return cached
+                if not create_if_missing:
+                    raise SecretProviderError(f"staging_job_key_not_found:{cache_id[0]}:{cache_id[1]}")
 
         enclave_enc, enclave_blind = self.get_clinic_encryption_keys(clinic_slug=clinic_slug)
         try:
@@ -453,10 +520,11 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
         vault_url, secret_name = self._resolve_vault_and_secret_name(name, clinic_slug)
         cache_key = (vault_url, secret_name)
         now = time.monotonic()
-        if self._cache_ttl > 0 and cache_key in self._cache:
-            val, exp = self._cache[cache_key]
-            if now < exp:
-                return val
+        if self._cache_ttl > 0:
+            with self._lock:
+                cached = self._cache.get(cache_key)
+            if cached is not None and now < cached[1]:
+                return cached[0]
 
         client = self._get_client(vault_url)
         try:
@@ -469,7 +537,8 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
             raise SecretProviderError(f"Key Vault secret '{secret_name}' is empty.")
 
         if self._cache_ttl > 0:
-            self._cache[cache_key] = (val, now + self._cache_ttl)
+            with self._lock:
+                self._cache[cache_key] = (val, time.monotonic() + self._cache_ttl)
         return val
 
     def _get_or_create_job_secret(
@@ -478,30 +547,27 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
         *,
         clinic_slug: str | None = None,
         create_if_missing: bool = True,
+        conn: Any | None = None,
     ) -> str:
-        """Retrieve a per-job Key Vault secret; create it on confirmed 404 unless soft-deleted/purged."""
+        """Retrieve a per-job Key Vault secret; create it on confirmed 404 unless soft-deleted/purged.
+
+        Serializes check-then-create across threads and processes (process-local lock + PostgreSQL
+        advisory lock when available) so concurrent creators never overwrite each other.
+        """
         vault_url, secret_name = self._resolve_vault_and_secret_name(logical_name, clinic_slug)
         cache_key = (vault_url, secret_name)
+        now = time.monotonic()
         with self._lock:
             if cache_key in self._purged_secrets:
                 raise SecretProviderError(f"staging_job_key_purged:{secret_name}")
-
-        now = time.monotonic()
-        if self._cache_ttl > 0 and cache_key in self._cache:
-            val, exp = self._cache[cache_key]
-            if now < exp:
-                return val
+            if self._cache_ttl > 0:
+                cached = self._cache.get(cache_key)
+                if cached is not None and now < cached[1]:
+                    return cached[0]
 
         client = self._get_client(vault_url)
-        try:
-            secret = client.get_secret(secret_name)
-        except Exception as exc:
-            if not _is_secret_not_found_error(exc):
-                raise SecretProviderError(
-                    f"Key Vault secret retrieval failed for '{secret_name}': {type(exc).__name__}"
-                ) from exc
 
-            # Confirmed 404: never silently regenerate if the secret is soft-deleted in Key Vault.
+        def _check_not_soft_deleted() -> None:
             get_deleted = getattr(client, "get_deleted_secret", None)
             if callable(get_deleted):
                 try:
@@ -514,35 +580,64 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
                 else:
                     raise SecretProviderError(f"staging_job_key_soft_deleted:{secret_name}")
 
+        try:
+            secret = client.get_secret(secret_name)
+        except Exception as exc:
+            if not _is_secret_not_found_error(exc):
+                raise SecretProviderError(
+                    f"Key Vault secret retrieval failed for '{secret_name}': {type(exc).__name__}"
+                ) from exc
+
             if not create_if_missing:
+                _check_not_soft_deleted()
                 raise SecretProviderError(f"staging_job_key_not_found:{secret_name}") from exc
 
-            set_secret = getattr(client, "set_secret", None)
-            if not callable(set_secret):
-                raise SecretProviderError("key_vault_client_missing_set_secret") from exc
+            with _secret_creation_lock(vault_url, secret_name, conn=conn):
+                with self._lock:
+                    if cache_key in self._purged_secrets:
+                        raise SecretProviderError(f"staging_job_key_purged:{secret_name}")
+                    if self._cache_ttl > 0:
+                        cached = self._cache.get(cache_key)
+                        if cached is not None and time.monotonic() < cached[1]:
+                            return cached[0]
 
-            new_key_material = base64.b64encode(py_secrets.token_bytes(32)).decode("ascii")
-            try:
-                set_secret(secret_name, new_key_material)
-            except Exception as set_exc:
-                raise SecretProviderError(
-                    f"Key Vault secret creation failed for '{secret_name}': {type(set_exc).__name__}"
-                ) from set_exc
+                # Re-check existence after acquiring lock so concurrent threads/processes converge on one key.
+                try:
+                    secret = client.get_secret(secret_name)
+                except Exception as retry_exc:
+                    if not _is_secret_not_found_error(retry_exc):
+                        raise SecretProviderError(
+                            f"Key Vault secret retrieval failed for '{secret_name}': {type(retry_exc).__name__}"
+                        ) from retry_exc
 
-            # Re-read so concurrent creators converge on the value stored in Key Vault.
-            try:
-                secret = client.get_secret(secret_name)
-            except Exception as read_exc:
-                raise SecretProviderError(
-                    f"Key Vault secret re-read failed for '{secret_name}': {type(read_exc).__name__}"
-                ) from read_exc
+                    _check_not_soft_deleted()
+
+                    set_secret = getattr(client, "set_secret", None)
+                    if not callable(set_secret):
+                        raise SecretProviderError("key_vault_client_missing_set_secret") from retry_exc
+
+                    new_key_material = base64.b64encode(py_secrets.token_bytes(32)).decode("ascii")
+                    try:
+                        set_secret(secret_name, new_key_material)
+                    except Exception as set_exc:
+                        raise SecretProviderError(
+                            f"Key Vault secret creation failed for '{secret_name}': {type(set_exc).__name__}"
+                        ) from set_exc
+
+                    try:
+                        secret = client.get_secret(secret_name)
+                    except Exception as read_exc:
+                        raise SecretProviderError(
+                            f"Key Vault secret re-read failed for '{secret_name}': {type(read_exc).__name__}"
+                        ) from read_exc
 
         val = (getattr(secret, "value", None) or "").strip()
         if not val:
             raise SecretProviderError(f"Key Vault secret '{secret_name}' is empty.")
 
         if self._cache_ttl > 0:
-            self._cache[cache_key] = (val, time.monotonic() + self._cache_ttl)
+            with self._lock:
+                self._cache[cache_key] = (val, time.monotonic() + self._cache_ttl)
         return val
 
     def get_staging_encryption_keys(
@@ -589,10 +684,12 @@ class AzureKeyVaultSecretProvider(KeyVaultSecretProvider):
 
     def invalidate(self, name: str | None = None, *, clinic_slug: str | None = None) -> None:
         if name is None:
-            self._cache.clear()
+            with self._lock:
+                self._cache.clear()
             return
         vault_url, secret_name = self._resolve_vault_and_secret_name(name, clinic_slug)
-        self._cache.pop((vault_url, secret_name), None)
+        with self._lock:
+            self._cache.pop((vault_url, secret_name), None)
 
     def delete_and_purge_staging_key(
         self, clinic_slug: str | None = None, *, job_id: UUID | str | None = None

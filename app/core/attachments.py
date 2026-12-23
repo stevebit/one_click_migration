@@ -329,6 +329,32 @@ def resolve_companion_file(
                 return True
         return False
 
+    def _is_in_allowed_shared_asset_folder(member_key: str) -> bool:
+        """Return True only if every relative subfolder below source_dir (or its ancestor) is a known shared asset folder."""
+        ancestors = _all_ancestor_dirs(member_key)
+        if not ancestors:
+            return False
+        rel_segments: list[str] = []
+        for anc in ancestors:
+            if anc == dir_norm or dir_norm.startswith(f"{anc}/"):
+                continue
+            rel_segments.append(Path(anc).name.lower())
+        return bool(rel_segments) and all(seg in SHARED_ASSET_FOLDER_NAMES for seg in rel_segments)
+
+    def _is_allowed_explicit_path(member_key: str) -> bool:
+        """For explicit paths containing directory segments, allow only this patient's own folder(s),
+        source_dir/ancestors, or known SHARED_ASSET_FOLDER_NAMES — never another patient's folder."""
+        if _in_other_patient_dir(member_key) or _looks_like_unowned_patient_dir(member_key):
+            return False
+        for anc in _all_ancestor_dirs(member_key):
+            if anc == dir_norm or dir_norm.startswith(f"{anc}/"):
+                continue
+            if _in_own_dedicated_dir(anc):
+                continue
+            if Path(anc).name.lower() not in SHARED_ASSET_FOLDER_NAMES:
+                return False
+        return True
+
     base = Path(low).name
 
     # 1. Patient's own dedicated folder(s): exact path, patient-prefixed, or unambiguous nested basename
@@ -343,7 +369,7 @@ def resolve_companion_file(
             elif low.startswith(f"{own_dir}/") and low not in cand_keys:
                 cand_keys.append(low)
             for ck in cand_keys:
-                if ck in zip_member_index and not _in_other_patient_dir(ck):
+                if ck in zip_member_index and not _in_other_patient_dir(ck) and not _looks_like_unowned_patient_dir(ck):
                     actual = zip_member_index[ck]
                     if actual not in exact_own:
                         exact_own.append(actual)
@@ -363,33 +389,34 @@ def resolve_companion_file(
             if len(pref_own) > 1:
                 return None
 
-        own_matches = [
-            actual
-            for k, actual in zip_member_index.items()
-            if _in_own_dedicated_dir(k)
-            and not _in_other_patient_dir(k)
-            and not k.endswith(".xml")
-            and Path(k).name.lower() == base
-        ]
-        if len(own_matches) == 1:
-            return own_matches[0]
-        if len(own_matches) > 1:
-            return None
-
-        if patient_id and "/" not in low:
-            pref = f"{patient_id.lower()}_{base}"
-            own_pref_matches = [
+        if "/" not in low:
+            own_matches = [
                 actual
                 for k, actual in zip_member_index.items()
                 if _in_own_dedicated_dir(k)
                 and not _in_other_patient_dir(k)
                 and not k.endswith(".xml")
-                and Path(k).name.lower() == pref
+                and Path(k).name.lower() == base
             ]
-            if len(own_pref_matches) == 1:
-                return own_pref_matches[0]
-            if len(own_pref_matches) > 1:
+            if len(own_matches) == 1:
+                return own_matches[0]
+            if len(own_matches) > 1:
                 return None
+
+            if patient_id:
+                pref = f"{patient_id.lower()}_{base}"
+                own_pref_matches = [
+                    actual
+                    for k, actual in zip_member_index.items()
+                    if _in_own_dedicated_dir(k)
+                    and not _in_other_patient_dir(k)
+                    and not k.endswith(".xml")
+                    and Path(k).name.lower() == pref
+                ]
+                if len(own_pref_matches) == 1:
+                    return own_pref_matches[0]
+                if len(own_pref_matches) > 1:
+                    return None
 
     def _has_other_patient_basename_collision() -> bool:
         return any(
@@ -399,7 +426,9 @@ def resolve_companion_file(
             for k in zip_member_index
         )
 
-    # 2. Exact path in shared source_dir, ZIP root, or shared parent root (NEVER inside other_patient_dirs).
+    # 2. Exact path in shared source_dir, ZIP root, or shared parent root.
+    #    For explicit paths with directory segments, refuse any non-shared-asset subfolder outside
+    #    this patient's own dedicated folder(s) / source_dir ancestors, and refuse unowned patient dirs.
     exact_shared_candidates: list[str] = []
     if dir_norm and not dir_is_own_dedicated:
         exact_shared_candidates.append(f"{dir_norm}/{low}")
@@ -410,9 +439,15 @@ def resolve_companion_file(
             exact_shared_candidates.append(f"{parent_root}/{low}")
 
     for cand in exact_shared_candidates:
-        if cand in zip_member_index and not _in_other_patient_dir(cand):
-            if "/" not in low and _has_other_patient_basename_collision():
-                return None
+        if cand in zip_member_index:
+            if "/" in low:
+                if not _is_allowed_explicit_path(cand):
+                    continue
+            else:
+                if _in_other_patient_dir(cand) or _looks_like_unowned_patient_dir(cand):
+                    continue
+                if _has_other_patient_basename_collision():
+                    return None
             return zip_member_index[cand]
 
     # Exact patient-ID-prefixed file at shared source_dir or ZIP root
@@ -420,20 +455,8 @@ def resolve_companion_file(
         pref_candidates = [f"{dir_norm}/{patient_id.lower()}_{base}"] if dir_norm else []
         pref_candidates.append(f"{patient_id.lower()}_{base}")
         for pc in pref_candidates:
-            if pc in zip_member_index and not _in_other_patient_dir(pc):
+            if pc in zip_member_index and not _in_other_patient_dir(pc) and not _looks_like_unowned_patient_dir(pc):
                 return zip_member_index[pc]
-
-    def _is_in_allowed_shared_asset_folder(member_key: str) -> bool:
-        """Return True only if every relative subfolder below source_dir (or its ancestor) is a known shared asset folder."""
-        ancestors = _all_ancestor_dirs(member_key)
-        if not ancestors:
-            return False
-        rel_segments: list[str] = []
-        for anc in ancestors:
-            if anc == dir_norm or dir_norm.startswith(f"{anc}/"):
-                continue
-            rel_segments.append(Path(anc).name.lower())
-        return bool(rel_segments) and all(seg in SHARED_ASSET_FOLDER_NAMES for seg in rel_segments)
 
     # 3. Bare-basename fallback ONLY inside genuinely unowned shared asset folders
     #    (never into other_patient_dirs, XML-containing dirs, patient-ID-named folders,

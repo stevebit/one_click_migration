@@ -86,6 +86,13 @@ class FieldEncryptor:
         if hmac.compare_digest(self._key, other._key):
             raise ValueError("staging_and_enclave_keys_must_be_separate")
 
+    def verify_key_roundtrip(self) -> bool:
+        """Verify active AES key material round-trips in memory (safe even for read-only encryptors)."""
+        nonce = os.urandom(12)
+        probe = b"preflight-key-roundtrip-probe"
+        ct = self._aesgcm.encrypt(nonce, probe, None)
+        return self._aesgcm.decrypt(nonce, ct, None) == probe
+
     @staticmethod
     def _resolve_clinic_slug(conn, clinic_id) -> str | None:
         clinic_slug: str | None = None
@@ -170,9 +177,17 @@ class FieldEncryptor:
         job_id_str = str(job_id).strip() if job_id is not None and str(job_id).strip() else None
         provider = secret_provider or get_secret_provider()
 
+        # Durable DB purge/destruction check MUST run on ALL for_staging paths whenever
+        # job_id and conn are available (regardless of allow_legacy_fallback) so a purged
+        # per-job key can never be recreated after a restart or from another process.
+        if job_id_str and cls._is_job_staging_purged(conn, job_id_str):
+            raise SecretProviderError(f"staging_job_key_purged:{job_id_str}")
+
         if not allow_legacy_fallback or not job_id_str:
             enc_key, blind_key = provider.get_staging_encryption_keys(
-                clinic_slug=clinic_slug, job_id=job_id_str
+                clinic_slug=clinic_slug,
+                job_id=job_id_str,
+                create_if_missing=not read_only,
             )
             return cls(
                 key_material=enc_key,
@@ -181,9 +196,6 @@ class FieldEncryptor:
                 job_id=job_id_str,
                 read_only=read_only,
             )
-
-        if cls._is_job_staging_purged(conn, job_id_str):
-            raise SecretProviderError(f"staging_job_key_purged:{job_id_str}")
 
         def _build_legacy_reader() -> "FieldEncryptor | None":
             try:

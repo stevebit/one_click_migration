@@ -4,55 +4,61 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="csrf-token" content="{{ csrf_token or '' }}" />
-  <title>{% block title %}Northstar EMR Migration Portal{% endblock %}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
-    header { background: #0f172a; color: #f8fafc; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
-    header a { color: #f8fafc; text-decoration: none; }
-    main { max-width: 1200px; margin: 24px auto; padding: 0 20px; }
-    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px; margin-bottom: 18px; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e2e8f0; }
-    .badge-warn { background: #fef3c7; color: #92400e; }
-    .badge-block { background: #fee2e2; color: #991b1b; }
-    .badge-ok { background: #dcfce7; color: #166534; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
-    pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow: auto; max-height: 520px; font-size: 12px; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-    .notice { background: #eff6ff; border-left: 4px solid #2563eb; padding: 10px 14px; font-size: 13px; margin-bottom: 16px; }
-    .btn { display: inline-block; padding: 8px 14px; border-radius: 6px; border: 1px solid transparent; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
-    .btn-primary { background: #2563eb; color: #fff; }
-    .btn-success { background: #16a34a; color: #fff; }
-    .btn-danger { background: #dc2626; color: #fff; }
-    .btn-secondary { background: #f1f5f9; color: #0f172a; border-color: #cbd5e1; }
-    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    input, select, textarea { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
-    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    #toast { display: none; padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 13px; font-weight: 500; }
-    .toast-ok { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
-    .toast-err { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
-  </style>
+  <title>{% block title %}Northstar Medical — Clinic Migration Portal{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="/static/brand/NorthstarMedical_Mark_For-Light-Backgrounds.svg" />
+  <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <header>
-    <div>
-      <a href="/"><strong>Northstar Guided EMR Migration Portal</strong></a>
-      <span style="font-size: 12px; opacity: 0.8; margin-left: 10px;">Built to PHIPA requirements · Isolated Clinic Enclave Cutover</span>
-    </div>
-    <div style="font-size: 13px;">
-      {% if user %}
-        <span>{{ user.full_name }} (<code>{{ user.role }}</code>)</span>
-        <button class="btn btn-secondary" style="margin-left: 10px; padding: 4px 10px;" onclick="logout()">Sign out</button>
-      {% else %}
-        <span style="opacity: 0.8;">Not signed in</span>
-      {% endif %}
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <a href="/" class="brand-link" aria-label="Northstar Medical Clinic Migration Portal">
+          <img
+            src="/static/brand/NorthstarMedical_Lockup-Horizontal_For-Light-Backgrounds.svg"
+            alt="Northstar Medical"
+            class="brand-lockup"
+          />
+        </a>
+        <span class="brand-divider" aria-hidden="true"></span>
+        <div class="brand-portal-meta">
+          <span class="brand-portal-title">Clinic Migration Portal</span>
+          <span class="brand-portal-subtitle">Built to PHIPA requirements · Isolated Enclave Cutover</span>
+        </div>
+      </div>
+      <div class="header-user">
+        {% if user %}
+          <span class="user-pill">
+            <span>{{ user.full_name }}</span>
+            <code>{{ user.role }}</code>
+          </span>
+          <button class="btn btn-secondary btn-sm" onclick="logout()">Sign out</button>
+        {% else %}
+          <span class="signed-out-note">Not signed in</span>
+        {% endif %}
+      </div>
     </div>
   </header>
-  <main>
-    <div id="toast"></div>
+
+  <main class="site-main">
+    <div id="toast" role="status" aria-live="polite"></div>
     {% block content %}{% endblock %}
   </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span class="footer-brand">
+        <img
+          src="/static/brand/NorthstarMedical_Mark_For-Light-Backgrounds.svg"
+          alt=""
+          class="footer-mark"
+          aria-hidden="true"
+        />
+        Northstar Medical · Clinic Migration Portal
+      </span>
+      <span>Built to PHIPA requirements · Ontario Clinics · The private care experience, for a price most can afford.</span>
+    </div>
+  </footer>
+
   <script>
     function getCsrfToken() {
       const meta = document.querySelector('meta[name="csrf-token"]');
