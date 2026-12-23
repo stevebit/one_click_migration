@@ -6,23 +6,64 @@
 </div>
 
 {% if not user %}
-<div class="card" style="max-width: 480px; margin-left: auto; margin-right: auto;">
+<div class="card auth-card">
+  <div class="auth-mark-wrap" aria-hidden="true">
+    <img
+      src="/static/brand/NorthstarMedical_Mark_For-Light-Backgrounds.svg"
+      alt=""
+      class="auth-mark"
+      width="28"
+      height="28"
+    />
+  </div>
   <span class="eyebrow">Clinic Access</span>
-  <h2>Sign In (Named Account Required)</h2>
-  <p class="muted-text" style="margin-top: 0; margin-bottom: 16px;">Local demo accounts (after running seed): <code>dr.demo@clinic.test</code> / <code>DemoPassword123!</code></p>
+  <h1>Sign In (Named Account Required)</h1>
+  <p class="muted-text" style="margin-top: 0; margin-bottom: 20px;">
+    Sign in with your clinic clinician, staff, or operator account to manage staging dry-runs and enclave cutovers.
+  </p>
   <form id="login-form" onsubmit="handleLogin(event)">
     <div class="form-field">
       <label class="form-label" for="login-email">Email</label>
-      <input type="email" id="login-email" value="dr.demo@clinic.test" required style="width: 100%;" />
+      <input
+        type="email"
+        id="login-email"
+        name="email"
+        autocomplete="email"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        value="dr.demo@clinic.test"
+        required
+        style="width: 100%;"
+      />
     </div>
     <div class="form-field">
       <label class="form-label" for="login-password">Password</label>
-      <input type="password" id="login-password" value="DemoPassword123!" required style="width: 100%;" />
+      <input
+        type="password"
+        id="login-password"
+        name="password"
+        autocomplete="current-password"
+        value="DemoPassword123!"
+        required
+        style="width: 100%;"
+      />
     </div>
-    <button type="submit" class="btn btn-primary" style="width: 100%;">Sign In</button>
+    <button type="submit" class="btn btn-primary btn-block" style="margin-top: 6px;">Sign In</button>
   </form>
+  <div class="auth-demo-box">
+    <strong>Local demo accounts (after running seed):</strong><br />
+    <code>dr.demo@clinic.test</code> · <code>staff.demo@clinic.test</code> · <code>ops.demo@northstar.test</code><br />
+    Password: <code>DemoPassword123!</code>
+  </div>
 </div>
 {% else %}
+<div class="page-intro">
+  <span class="eyebrow">Migration Workspace</span>
+  <h1>Ontario Clinic Migrations</h1>
+  <p>Start a new isolated staging job or resume validation, clinician sign-off, and cutover for active clinic runs.</p>
+</div>
+
 <div class="grid-2">
   <div class="card">
     <span class="eyebrow">New Migration</span>
@@ -30,7 +71,7 @@
     <form id="create-job-form" onsubmit="handleCreateJob(event)">
       <div class="form-field">
         <label class="form-label" for="job-clinic">Clinic</label>
-        <select id="job-clinic" required style="width: 100%;">
+        <select id="job-clinic" name="clinic_id" required style="width: 100%;">
           {% for c in clinics %}
           <option value="{{ c.id }}">{{ c.name }} ({{ c.slug }})</option>
           {% endfor %}
@@ -38,7 +79,7 @@
       </div>
       <div class="form-field">
         <label class="form-label" for="job-adapter">Source EMR Adapter</label>
-        <select id="job-adapter" style="width: 100%;">
+        <select id="job-adapter" name="adapter_name" style="width: 100%;">
           {% for a in adapters %}
           <option value="{{ a.name }}">{{ a.display_name }} ({{ a.name }})</option>
           {% endfor %}
@@ -46,40 +87,49 @@
       </div>
       <div class="form-field">
         <label class="form-label" for="job-mode">Migration Mode</label>
-        <select id="job-mode" style="width: 100%;">
+        <select id="job-mode" name="mode" style="width: 100%;">
           <option value="initial">Initial Full Migration</option>
           <option value="delta">Delta Cutover Upsert</option>
           <option value="bulk_pdf">Bulk PDF Chart Fallback</option>
         </select>
       </div>
-      <button type="submit" class="btn btn-primary">Create Migration Job</button>
+      <button type="submit" class="btn btn-primary" style="margin-top: 4px;">Create Migration Job</button>
     </form>
   </div>
 
   <div class="card">
     <span class="eyebrow">Activity</span>
-    <h2>Recent Migration Jobs ({{ jobs|length }})</h2>
+    <h2>Recent Migration Jobs <span class="tabular-nums">({{ jobs|length }})</span></h2>
     {% if jobs %}
-    <div class="table-wrap">
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Recent migration jobs">
       <table>
         <thead>
-          <tr><th>Job</th><th>Adapter</th><th>Mode</th><th>Status</th><th></th></tr>
+          <tr>
+            <th scope="col">Job</th>
+            <th scope="col">Adapter</th>
+            <th scope="col">Mode</th>
+            <th scope="col">Status</th>
+            <th scope="col"><span class="visually-hidden">Action</span></th>
+          </tr>
         </thead>
         <tbody>
           {% for j in jobs %}
           <tr>
-            <td><code>{{ j.id|string|truncate(10, True, '') }}</code></td>
+            <td><code title="{{ j.id }}">{{ j.id|string|truncate(10, True, '') }}</code></td>
             <td>{{ j.adapter_name }}</td>
             <td>{{ j.mode }}</td>
             <td><span class="badge {% if j.status in ['cut_over','accepted','wiped'] %}badge-ok{% elif j.status in ['failed','rejected'] %}badge-block{% else %}badge-warn{% endif %}">{{ j.status }}</span></td>
-            <td><a class="btn btn-secondary btn-sm" href="/ui/jobs/{{ j.id }}">Open</a></td>
+            <td class="td-actions"><a class="btn btn-secondary btn-sm" href="/ui/jobs/{{ j.id }}">Open</a></td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
     {% else %}
-    <p class="muted-text">No jobs yet. Create one on the left.</p>
+    <div class="empty-state">
+      <p class="empty-state-title">No migration jobs yet</p>
+      <p>Create a new staging job on the left to upload clinic export files and run a dry-run.</p>
+    </div>
     {% endif %}
   </div>
 </div>
@@ -88,10 +138,15 @@
 <div class="card">
   <span class="eyebrow">Ontario EMR Coverage</span>
   <h2>Supported Ontario EMR Adapters</h2>
-  <div class="table-wrap">
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Supported Ontario EMR adapters">
     <table>
       <thead>
-        <tr><th>Adapter</th><th>EMR Platform</th><th>Source System</th><th>Ontario Coverage</th></tr>
+        <tr>
+          <th scope="col">Adapter</th>
+          <th scope="col">EMR Platform</th>
+          <th scope="col">Source System</th>
+          <th scope="col">Ontario Coverage</th>
+        </tr>
       </thead>
       <tbody>
         {% for a in adapters %}

@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
   <header class="site-header">
     <div class="header-inner">
       <div class="brand-group">
@@ -17,6 +19,8 @@
             src="/static/brand/NorthstarMedical_Lockup-Horizontal_For-Light-Backgrounds.svg"
             alt="Northstar Medical"
             class="brand-lockup"
+            width="113"
+            height="30"
           />
         </a>
         <span class="brand-divider" aria-hidden="true"></span>
@@ -28,10 +32,10 @@
       <div class="header-user">
         {% if user %}
           <span class="user-pill">
-            <span>{{ user.full_name }}</span>
+            <span class="user-pill-name">{{ user.full_name }}</span>
             <code>{{ user.role }}</code>
           </span>
-          <button class="btn btn-secondary btn-sm" onclick="logout()">Sign out</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="logout()">Sign out</button>
         {% else %}
           <span class="signed-out-note">Not signed in</span>
         {% endif %}
@@ -39,7 +43,7 @@
     </div>
   </header>
 
-  <main class="site-main">
+  <main class="site-main" id="main-content" tabindex="-1">
     <div id="toast" role="status" aria-live="polite"></div>
     {% block content %}{% endblock %}
   </main>
@@ -51,6 +55,8 @@
           src="/static/brand/NorthstarMedical_Mark_For-Light-Backgrounds.svg"
           alt=""
           class="footer-mark"
+          width="18"
+          height="18"
           aria-hidden="true"
         />
         Northstar Medical · Clinic Migration Portal

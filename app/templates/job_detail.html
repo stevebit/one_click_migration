@@ -20,31 +20,48 @@
 } %}
 {% set current_stage = stage_map.get(job.status, 1) %}
 {% set can_operate = user.role in ['clinic_clinician', 'northstar_operator'] %}
+{% set is_staff = user.role == 'clinic_uploader' %}
+{% set is_clinician = user.role == 'clinic_clinician' %}
+{% set is_operator = user.role == 'northstar_operator' %}
 {% set is_cutover_running = job.status == 'cutting_over' or (job.status == 'approved' and job.cutover_requested) %}
 {% set is_dry_run_running = job.status in ['queued_dry_run', 'scanned', 'parsed', 'mapped'] %}
 
-<div class="card">
+{% macro step_check_icon() -%}
+<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M3 7.3L5.7 10L11 4.3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+{%- endmacro %}
+
+{% macro lock_mini_icon() -%}
+<svg class="stepper-role-lock" viewBox="0 0 12 12" fill="none" aria-hidden="true"><rect x="2.25" y="5.5" width="7.5" height="5.25" rx="1.25" stroke="currentColor" stroke-width="1.2"/><path d="M4 5.5V4a2 2 0 0 1 4 0v1.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+{%- endmacro %}
+
+<div class="card card-hero">
   <a href="/" class="back-link">&larr; All Jobs</a>
   <div class="card-header">
-    <div>
+    <div class="card-header-main">
       <span class="eyebrow">Migration Job</span>
-      <h2 style="margin:0;">Migration Job <code>{{ job.id }}</code></h2>
-      <p style="margin:8px 0 0; font-size: 14px;">
-        Adapter: <strong>{{ job.adapter_name }}</strong> ·
-        Mode: <strong>{{ job.mode }}</strong> ·
-        Status: <span class="badge {% if job.status in ['cut_over','accepted','wiped'] %}badge-ok{% elif job.status in ['failed','rejected','rolled_back'] %}badge-block{% else %}badge-warn{% endif %}">{{ job.status }}</span> ·
-        Mapper: <code>{{ job.mapper_version }}</code>
+      <h1 class="page-title" style="margin:0;">Migration Job <code class="fhir-id-pill" title="{{ job.id }}" style="font-size:0.72em;">{{ job.id }}</code></h1>
+      <div class="meta-row">
+        <span class="meta-item">Adapter: <strong>{{ job.adapter_name }}</strong></span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span class="meta-item">Mode: <strong>{{ job.mode }}</strong></span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span class="meta-item">Status: <span class="badge {% if job.status in ['cut_over','accepted','wiped'] %}badge-ok{% elif job.status in ['failed','rejected','rolled_back'] %}badge-block{% else %}badge-warn{% endif %}">{{ job.status }}</span></span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span class="meta-item">Mapper: <code>{{ job.mapper_version }}</code></span>
+      </div>
+      <p class="meta-sub">
+        <span>Staged Data Hash:</span>
+        <code>{{ job.staged_data_hash or "pending" }}</code>
       </p>
-      <p class="muted-text" style="font-size: 12px; margin: 6px 0 0;">Staged Data Hash: <code>{{ job.staged_data_hash or "pending" }}</code></p>
     </div>
-    <div class="row-actions">
+    <div class="header-actions">
       {% if job.status == 'uploaded' %}
         <label class="check-label" title="Optional clinician-gated OCR/AI suggestions. Suggestions are never auto-written to clinical tables.">
           <input type="checkbox" id="enable-ai-suggestions" {% if job.enable_ai_suggestions %}checked{% endif %} />
-          AI/OCR Suggestions (clinician-gated)
+          <span>AI/OCR Suggestions (clinician-gated)</span>
         </label>
-        <button id="btn-run-dry-run" class="btn btn-primary" onclick="runDryRun()">Run Dry-Run Pipeline</button>
-        <button id="btn-queue-dry-run" class="btn btn-secondary" onclick="queueDryRun()">Queue for Worker</button>
+        <button type="button" id="btn-run-dry-run" class="btn btn-primary" onclick="runDryRun()">Run Dry-Run Pipeline</button>
+        <button type="button" id="btn-queue-dry-run" class="btn btn-secondary" onclick="queueDryRun()">Queue for Worker</button>
       {% elif is_dry_run_running %}
         <span class="badge badge-warn"><span class="spinner" aria-hidden="true"></span> Dry-Run Processing ({{ job.status }})</span>
       {% elif job.status == 'awaiting_signoff' and user.role == 'clinic_clinician' %}
@@ -52,24 +69,24 @@
       {% elif is_cutover_running %}
         <span class="badge badge-warn"><span class="spinner" aria-hidden="true"></span> Cutover Running...</span>
       {% elif job.status == 'approved' and can_operate %}
-        <button id="btn-execute-cutover" class="btn btn-success" onclick="executeCutover()">One-Click Cutover to Enclave</button>
+        <button type="button" id="btn-execute-cutover" class="btn btn-success" onclick="executeCutover()">One-Click Cutover to Enclave</button>
       {% elif job.status == 'cut_over' %}
         {% if user.role == 'clinic_clinician' %}
-          <button id="btn-final-acceptance" class="btn btn-success" onclick="finalAcceptance()">Sign-Off 2: Final Acceptance</button>
+          <button type="button" id="btn-final-acceptance" class="btn btn-success" onclick="finalAcceptance()">Sign-Off 2: Final Acceptance</button>
         {% endif %}
         {% if can_operate %}
-          <button id="btn-rollback" class="btn btn-danger" onclick="rollbackCutover()">Rollback Batch</button>
+          <button type="button" id="btn-rollback" class="btn btn-danger" onclick="rollbackCutover()">Rollback Batch</button>
         {% endif %}
       {% elif job.status == 'accepted' and can_operate and not (quarantined_dicom_count and quarantined_dicom_count > 0) %}
-        <button id="btn-wipe-staging" class="btn btn-danger" onclick="wipeStaging()">Execute Verified Staging Wipe</button>
+        <button type="button" id="btn-wipe-staging" class="btn btn-danger" onclick="wipeStaging()">Execute Verified Staging Wipe</button>
       {% elif job.status == 'wiped' and destruction_record and destruction_record.status == 'deletion_requested' %}
         <span class="badge badge-warn">Destruction Pending Key Purge &amp; Backup Expiry</span>
         {% if can_operate %}
-          <button id="btn-confirm-destruction" class="btn btn-danger" onclick="confirmDestruction()">Phase 2: Confirm Destruction</button>
+          <button type="button" id="btn-confirm-destruction" class="btn btn-danger" onclick="confirmDestruction()">Phase 2: Confirm Destruction</button>
         {% endif %}
       {% endif %}
       {% if job.status in ['cut_over', 'accepted', 'wiped'] %}
-        <a class="btn btn-secondary" href="/api/jobs/{{ job.id }}/certificate.pdf" target="_blank">Completion Certificate PDF</a>
+        <a class="btn btn-secondary" href="/api/jobs/{{ job.id }}/certificate.pdf" target="_blank" rel="noopener">Completion Certificate PDF</a>
       {% endif %}
     </div>
   </div>
@@ -80,7 +97,7 @@
       <input type="checkbox" id="confirm-dicom-disposition" />
       <span>Confirm clinic PACS disposition for <strong>{{ quarantined_dicom_count }} quarantined DICOM (.dcm) file(s)</strong> before wiping staging PHI.</span>
     </label>
-    <button id="btn-wipe-staging" class="btn btn-danger" onclick="wipeStaging()">Execute Verified Staging Wipe</button>
+    <button type="button" id="btn-wipe-staging" class="btn btn-danger" onclick="wipeStaging()">Execute Verified Staging Wipe</button>
   </div>
   {% endif %}
 
@@ -110,33 +127,98 @@
     {% endif %}
   {% endif %}
 
-  <ol class="stepper" aria-label="Migration lifecycle stages">
-    <li class="stepper-step {% if current_stage > 1 %}is-done{% elif current_stage == 1 %}is-current{% elif job.status in ['failed','rejected'] %}is-error{% endif %}">
-      <span class="stepper-num">1</span><span>Upload</span>
-    </li>
-    <li class="stepper-step {% if current_stage > 2 %}is-done{% elif current_stage == 2 %}is-current{% endif %}">
-      <span class="stepper-num">2</span><span>Dry-Run</span>
-    </li>
-    <li class="stepper-step {% if current_stage > 3 %}is-done{% elif current_stage == 3 %}is-current{% endif %}">
-      <span class="stepper-num">3</span><span>Sign-Off 1</span>
-    </li>
-    <li class="stepper-step {% if current_stage > 4 %}is-done{% elif current_stage == 4 %}{% if job.status == 'rolled_back' %}is-error{% else %}is-current{% endif %}{% endif %}">
-      <span class="stepper-num">4</span><span>Cutover</span>
-    </li>
-    <li class="stepper-step {% if current_stage > 5 %}is-done{% elif current_stage == 5 %}is-current{% endif %}">
-      <span class="stepper-num">5</span><span>Acceptance</span>
-    </li>
-    <li class="stepper-step {% if current_stage > 6 %}is-done{% elif current_stage == 6 %}is-current{% endif %}">
-      <span class="stepper-num">6</span><span>Staging Wipe</span>
-    </li>
-  </ol>
+  {% if is_staff and job.status == 'awaiting_signoff' %}
+  <div class="status-banner status-banner-info">
+    <span><strong>Awaiting Clinic Clinician (Stage 3):</strong> Your upload and dry-run steps are complete. Sample chart validation and Sign-Off 1 require an authorized clinic clinician account.</span>
+  </div>
+  {% elif is_staff and job.status == 'approved' and not is_cutover_running %}
+  <div class="status-banner status-banner-info">
+    <span><strong>Awaiting Clinician or Operator (Stage 4):</strong> Sign-Off 1 is approved. Enclave transfer will be started by a clinic clinician or Northstar operator.</span>
+  </div>
+  {% elif is_staff and job.status == 'cut_over' %}
+  <div class="status-banner status-banner-info">
+    <span><strong>Awaiting Clinic Clinician (Stage 5):</strong> Enclave transfer is complete. Final acceptance (Sign-Off 2) requires an authorized clinic clinician account.</span>
+  </div>
+  {% elif is_staff and job.status == 'accepted' %}
+  <div class="status-banner status-banner-info">
+    <span><strong>Awaiting Clinician or Operator (Stage 6):</strong> Final acceptance is recorded. Staging cleanup is handled by a clinic clinician or Northstar operator.</span>
+  </div>
+  {% elif is_operator and job.status in ['awaiting_signoff', 'cut_over'] %}
+  <div class="status-banner status-banner-info">
+    <span><strong>Clinician Gate Active:</strong> Clinical sign-offs and decrypted PHI review are restricted to an authorized clinic clinician account.</span>
+  </div>
+  {% endif %}
+
+  <nav class="stepper-nav" aria-label="Migration lifecycle stages">
+    <div class="stepper-head">
+      <span class="eyebrow" style="margin: 0;">Lifecycle Progress</span>
+      <span class="stepper-legend">
+        {% if is_staff %}
+          Your stages: 1–2 (Upload &amp; Dry-Run) · Stages 3–6 require a clinic clinician or operator
+        {% elif is_clinician %}
+          Clinician gates: Stage 3 (Sign-Off 1) &amp; Stage 5 (Acceptance)
+        {% else %}
+          Operator stages: Stage 4 (Cutover) &amp; Stage 6 (Staging Wipe) · Sign-offs require clinic clinician
+        {% endif %}
+      </span>
+    </div>
+    <ol class="stepper" role="list">
+      <li class="stepper-step {% if current_stage > 1 %}is-done{% elif current_stage == 1 %}is-current{% elif job.status in ['failed','rejected'] %}is-error{% endif %}{% if is_operator %} is-other-role{% endif %}"{% if current_stage == 1 %} aria-current="step"{% endif %}>
+        <span class="stepper-num" aria-hidden="true">{% if current_stage > 1 %}{{ step_check_icon() }}{% elif job.status in ['failed','rejected'] %}!{% else %}1{% endif %}</span>
+        <span class="stepper-body">
+          <span class="stepper-label">{% if current_stage > 1 %}<span class="visually-hidden">Completed: </span>{% elif current_stage == 1 %}<span class="visually-hidden">Current stage: </span>{% endif %}Upload</span>
+          <span class="stepper-role">{% if is_staff %}Your step{% else %}Clinic Staff{% endif %}</span>
+        </span>
+      </li>
+
+      <li class="stepper-step {% if current_stage > 2 %}is-done{% elif current_stage == 2 %}is-current{% endif %}{% if is_operator %} is-other-role{% endif %}"{% if current_stage == 2 %} aria-current="step"{% endif %}>
+        <span class="stepper-num" aria-hidden="true">{% if current_stage > 2 %}{{ step_check_icon() }}{% else %}2{% endif %}</span>
+        <span class="stepper-body">
+          <span class="stepper-label">{% if current_stage > 2 %}<span class="visually-hidden">Completed: </span>{% elif current_stage == 2 %}<span class="visually-hidden">Current stage: </span>{% endif %}Dry-Run</span>
+          <span class="stepper-role">{% if is_staff %}Your step{% else %}Staff · Clinician{% endif %}</span>
+        </span>
+      </li>
+
+      <li class="stepper-step {% if current_stage > 3 %}is-done{% elif current_stage == 3 %}is-current{% endif %}{% if not is_clinician %} is-other-role{% endif %}"{% if current_stage == 3 %} aria-current="step"{% endif %}>
+        <span class="stepper-num" aria-hidden="true">{% if current_stage > 3 %}{{ step_check_icon() }}{% else %}3{% endif %}</span>
+        <span class="stepper-body">
+          <span class="stepper-label">{% if current_stage > 3 %}<span class="visually-hidden">Completed: </span>{% elif current_stage == 3 %}<span class="visually-hidden">Current stage: </span>{% endif %}Sign-Off 1</span>
+          <span class="stepper-role">{% if not is_clinician %}{{ lock_mini_icon() }}{% endif %}{% if is_clinician %}Your gate{% else %}Clinician only{% endif %}</span>
+        </span>
+      </li>
+
+      <li class="stepper-step {% if current_stage > 4 %}is-done{% elif current_stage == 4 %}{% if job.status == 'rolled_back' %}is-error{% else %}is-current{% endif %}{% endif %}{% if is_staff %} is-other-role{% endif %}"{% if current_stage == 4 and job.status != 'rolled_back' %} aria-current="step"{% endif %}>
+        <span class="stepper-num" aria-hidden="true">{% if current_stage > 4 %}{{ step_check_icon() }}{% elif current_stage == 4 and job.status == 'rolled_back' %}!{% else %}4{% endif %}</span>
+        <span class="stepper-body">
+          <span class="stepper-label">{% if current_stage > 4 %}<span class="visually-hidden">Completed: </span>{% elif current_stage == 4 %}<span class="visually-hidden">Current stage: </span>{% endif %}Cutover</span>
+          <span class="stepper-role">{% if is_staff %}{{ lock_mini_icon() }}{% endif %}Clinician · Ops</span>
+        </span>
+      </li>
+
+      <li class="stepper-step {% if current_stage > 5 %}is-done{% elif current_stage == 5 %}is-current{% endif %}{% if not is_clinician %} is-other-role{% endif %}"{% if current_stage == 5 %} aria-current="step"{% endif %}>
+        <span class="stepper-num" aria-hidden="true">{% if current_stage > 5 %}{{ step_check_icon() }}{% else %}5{% endif %}</span>
+        <span class="stepper-body">
+          <span class="stepper-label">{% if current_stage > 5 %}<span class="visually-hidden">Completed: </span>{% elif current_stage == 5 %}<span class="visually-hidden">Current stage: </span>{% endif %}Acceptance</span>
+          <span class="stepper-role">{% if not is_clinician %}{{ lock_mini_icon() }}{% endif %}{% if is_clinician %}Your gate{% else %}Clinician only{% endif %}</span>
+        </span>
+      </li>
+
+      <li class="stepper-step {% if current_stage > 6 %}is-done{% elif current_stage == 6 %}is-current{% endif %}{% if is_staff %} is-other-role{% endif %}"{% if current_stage == 6 %} aria-current="step"{% endif %}>
+        <span class="stepper-num" aria-hidden="true">{% if current_stage > 6 %}{{ step_check_icon() }}{% else %}6{% endif %}</span>
+        <span class="stepper-body">
+          <span class="stepper-label">{% if current_stage > 6 %}<span class="visually-hidden">Completed: </span>{% elif current_stage == 6 %}<span class="visually-hidden">Current stage: </span>{% endif %}Staging Wipe</span>
+          <span class="stepper-role">{% if is_staff %}{{ lock_mini_icon() }}{% endif %}Clinician · Ops</span>
+        </span>
+      </li>
+    </ol>
+  </nav>
 </div>
 
 {% if job.status == 'uploaded' %}
 <div class="card">
   <span class="eyebrow">Stage 1</span>
-  <h3>Stage 1 — Upload Clinic Export Kit</h3>
-  <p class="muted-text" style="margin-top: 0;">
+  <h2>Stage 1 — Upload Clinic Export Kit</h2>
+  <p class="section-desc">
     Required and optional files for <strong>{{ job.adapter_name }}</strong> (<code>{{ job.mode }}</code> mode). You may upload files one at a time or select multiple kit files at once.
   </p>
 
@@ -153,7 +235,7 @@
           <span class="badge">Optional</span>
         {% endif %}
       </div>
-      <div class="muted-text" style="font-size: 12px;">
+      <div class="muted-text" style="font-size: 0.78125rem;">
         {% if item.uploaded %}
           {{ item.uploaded_files|join(', ') }}
         {% else %}
@@ -164,7 +246,7 @@
     {% endfor %}
   </div>
 
-  <form id="upload-form" onsubmit="handleUpload(event)" class="row-actions">
+  <form id="upload-form" onsubmit="handleUpload(event)" class="upload-bar">
     <select id="upload-role" aria-label="File role">
       <option value="cds_zip" {% if next_upload_role == 'cds_zip' %}selected{% endif %}>CDS 5.1/5.2 XML ZIP (.zip)</option>
       <option value="patient_list_csv" {% if next_upload_role == 'patient_list_csv' %}selected{% endif %}>Patient List (.txt / .csv)</option>
@@ -172,20 +254,27 @@
       <option value="address_book_csv" {% if next_upload_role == 'address_book_csv' %}selected{% endif %}>Address Book (.csv)</option>
       <option value="bulk_pdf_zip" {% if next_upload_role == 'bulk_pdf_zip' %}selected{% endif %}>Bulk PDF Charts ZIP (.zip)</option>
     </select>
-    <input type="file" id="upload-file" multiple required />
+    <input type="file" id="upload-file" aria-label="Select clinic export files" multiple required />
     <button type="submit" id="btn-upload-file" class="btn btn-primary">Upload File(s)</button>
   </form>
 
   {% if files %}
-  <div class="table-wrap" style="margin-top: 14px;">
+  <div class="table-wrap" style="margin-top: 16px;" tabindex="0" role="region" aria-label="Uploaded export files">
     <table>
-      <thead><tr><th>Role</th><th>Filename</th><th>Size</th><th>Status</th></tr></thead>
+      <thead>
+        <tr>
+          <th scope="col">Role</th>
+          <th scope="col">Filename</th>
+          <th scope="col">Size</th>
+          <th scope="col">Status</th>
+        </tr>
+      </thead>
       <tbody>
         {% for f in files %}
         <tr>
           <td><code>{{ f.file_role }}</code></td>
           <td>{{ f.original_filename }}</td>
-          <td>{{ f.size_bytes }} bytes</td>
+          <td class="tabular-nums">{{ f.size_bytes }} bytes</td>
           <td>
             {% if f.scan_status == 'clean' %}
               <span class="badge badge-ok">Verified clean</span>
@@ -208,20 +297,24 @@
 {% set recon = job.reconciliation_json or {} %}
 <div class="card card-accent" id="signoff-1-card">
   <span class="eyebrow">Stage 3 — Clinician Gate</span>
-  <h3>Sign-Off 1 — Clinician Cutover Authorization</h3>
-  <p class="muted-text" style="margin-top:0;">
+  <h2>Sign-Off 1 — Clinician Cutover Authorization</h2>
+  <p class="section-desc">
     Only a named clinician for this clinic may authorize cutover. Review all selected sample charts
-    (<strong>{{ samples_reviewed }} / {{ samples_total }}</strong> reviewed), resolve all blocking warnings
-    (<strong>{{ recon.get('blocking_unresolved_warnings', 0) }}</strong> remaining), and tick every scope-limit acknowledgement below:
+    (<strong class="tabular-nums">{{ samples_reviewed }} / {{ samples_total }}</strong> reviewed), resolve all blocking warnings
+    (<strong class="tabular-nums">{{ recon.get('blocking_unresolved_warnings', 0) }}</strong> remaining), and tick every scope-limit acknowledgement below:
   </p>
   <form id="signoff-1-form" onsubmit="submitCutoverSignoff(event)" novalidate>
-    {% for gap in (recon.get('scope_gaps') or []) %}
-    <label class="check-label" style="display:flex; margin-bottom:8px;">
-      <input type="checkbox" class="scope-ack" value="{{ gap }}" /> <span>{{ gap }}</span>
-    </label>
-    {% endfor %}
+    <div class="scope-ack-list">
+      {% for gap in (recon.get('scope_gaps') or []) %}
+      <label class="check-label scope-ack-item">
+        <input type="checkbox" class="scope-ack" value="{{ gap }}" />
+        <span>{{ gap }}</span>
+      </label>
+      {% endfor %}
+    </div>
     <div id="signoff-validation-error" class="inline-validation-error" style="display:none;" role="alert"></div>
-    <div style="margin: 14px 0;">
+    <div class="form-field" style="margin-top: 16px;">
+      <label class="form-label" for="signoff-notes">Clinician Review Notes (PHI-free)</label>
       <input type="text" id="signoff-notes" placeholder="Clinician review notes (no PHI)" style="width: min(560px, 100%);" />
     </div>
     <button type="submit" id="btn-signoff-1" class="btn btn-success">Approve Sample Charts &amp; Authorize Cutover</button>
@@ -233,16 +326,19 @@
 {% if recon %}
 <div class="card">
   <span class="eyebrow">{% if job.status == 'wiped' %}Pre-Wipe Snapshot{% else %}Stage 2–3 Verification{% endif %}</span>
-  <h3>{% if job.status == 'wiped' %}Pre-Wipe Reconciliation Snapshot (Staging Rows Removed){% else %}Dry-Run Reconciliation Summary{% endif %}</h3>
+  <h2>{% if job.status == 'wiped' %}Pre-Wipe Reconciliation Snapshot (Staging Rows Removed){% else %}Dry-Run Reconciliation Summary{% endif %}</h2>
   {% if job.status == 'wiped' %}
-  <p class="muted-text" style="margin-top:0;">
-    Staging PHI tables have been wiped (<strong>{{ patients_total }}</strong> staged patients and <strong>{{ staged_records_remaining }}</strong> staged records remain). The figures below are the immutable pre-wipe reconciliation snapshot.
+  <p class="section-desc">
+    Staging PHI tables have been wiped (<strong class="tabular-nums">{{ patients_total }}</strong> staged patients and <strong class="tabular-nums">{{ staged_records_remaining }}</strong> staged records remain). The figures below are the immutable pre-wipe reconciliation snapshot.
   </p>
   {% endif %}
   <div class="grid-3">
     <div class="metric-tile">
       <div class="metric-label">Parsed Patients</div>
-      <div class="metric-value">{{ recon.get('parsed_patients', 0) }} <span class="muted-text" style="font-weight:500;">(Failed: {{ recon.get('failed_patients', 0) }}, Accepted Failed: {{ recon.get('accepted_failed_patients', 0) }})</span></div>
+      <div class="metric-value">
+        <span>{{ recon.get('parsed_patients', 0) }}</span>
+        <span class="metric-sub">(Failed: {{ recon.get('failed_patients', 0) }}, Accepted Failed: {{ recon.get('accepted_failed_patients', 0) }})</span>
+      </div>
     </div>
     <div class="metric-tile">
       <div class="metric-label">Sample Charts Reviewed</div>
@@ -266,25 +362,37 @@
     </div>
   </div>
   {% if recon.get('domain_counts') %}
-  <p style="font-size:13px; margin-top:16px; margin-bottom:0;"><strong>{% if job.status == 'wiped' %}Pre-Wipe {% endif %}Staged Domain Counts:</strong>
+  <div class="domain-counts-bar">
+    <strong>{% if job.status == 'wiped' %}Pre-Wipe {% endif %}Staged Domain Counts:</strong>
     {% for tbl, cnt in recon.get('domain_counts').items() %}
-      <span class="badge" style="margin:2px;">{{ tbl }}: {{ cnt }}</span>
+      <span class="badge">{{ tbl }}: {{ cnt }}</span>
     {% endfor %}
-  </p>
+  </div>
   {% endif %}
 </div>
 {% endif %}
 
 <div class="card">
   <span class="eyebrow">Chart Validation</span>
-  <h3>Sample Charts (5–30 Risk-Selected) &amp; Staged Patients ({{ patients_total }})</h3>
+  <h2>Sample Charts (5–30 Risk-Selected) &amp; Staged Patients <span class="tabular-nums">({{ patients_total }})</span></h2>
   {% if job.status == 'wiped' and patients_total == 0 %}
-    <p class="muted-text" style="margin-bottom:0;">All staged patient rows were permanently deleted during Stage 6 Staging Wipe.</p>
+    <div class="empty-state">
+      <p class="empty-state-title">Staging rows wiped</p>
+      <p>All staged patient rows were permanently deleted during Stage 6 Staging Wipe.</p>
+    </div>
   {% elif patients %}
-  <div class="table-wrap">
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Sample charts and staged patients">
     <table>
       <thead>
-        <tr><th>Patient Key</th><th>Parse</th><th>Dedup</th><th>Risk Score</th><th>Sample / Review</th><th>Archive</th><th>Actions</th></tr>
+        <tr>
+          <th scope="col">Patient Key</th>
+          <th scope="col">Parse</th>
+          <th scope="col">Dedup</th>
+          <th scope="col">Risk Score</th>
+          <th scope="col">Sample / Review</th>
+          <th scope="col">Archive</th>
+          <th scope="col">Actions</th>
+        </tr>
       </thead>
       <tbody>
         {% for p in patients %}
@@ -303,7 +411,7 @@
             {{ p.dedup_status }}
             {% if p.is_skipped %}<span class="badge badge-warn">skipped</span>{% endif %}
           </td>
-          <td>{{ p.risk_score }}</td>
+          <td class="tabular-nums">{{ p.risk_score }}</td>
           <td>
             {% if p.sample_selected %}
               <span class="badge badge-warn">Sample</span>
@@ -313,7 +421,7 @@
                 <span class="badge">Pending Review</span>
               {% endif %}
             {% else %}
-              —
+              <span class="muted-text">—</span>
             {% endif %}
           </td>
           <td>{{ p.archive_source or "—" }}</td>
@@ -324,16 +432,16 @@
               <span class="badge">Clinical Role Required</span>
             {% endif %}
             {% if p.duplicate_resolution %}
-              <button class="btn btn-secondary btn-sm" disabled title="Duplicate decision is locked">
+              <button type="button" class="btn btn-secondary btn-sm" disabled title="Duplicate decision is locked">
                 {% if p.duplicate_resolution == 'skip_duplicate' %}Locked: Skipped Duplicate{% else %}Locked: Kept Separate{% endif %}
               </button>
             {% elif user.role == 'clinic_clinician' and job.status in ['awaiting_signoff', 'failed'] %}
               {% if p.has_unresolved_duplicate or (p.dedup_status in ['exact_match', 'probable_match', 'conflict'] and not p.is_skipped and p.parse_status == 'parsed') %}
-                <button class="btn btn-danger btn-sm" onclick="resolveDuplicate('{{ p.id }}', 'skip_duplicate')">Skip Duplicate</button>
-                <button class="btn btn-secondary btn-sm" onclick="resolveDuplicate('{{ p.id }}', 'keep_separate')">Keep Separate</button>
+                <button type="button" class="btn btn-danger btn-sm" onclick="resolveDuplicate('{{ p.id }}', 'skip_duplicate')">Skip Duplicate</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="resolveDuplicate('{{ p.id }}', 'keep_separate')">Keep Separate</button>
               {% endif %}
               {% if p.parse_status == 'failed' %}
-                <button class="btn btn-danger btn-sm" onclick="acceptFailedPatient('{{ p.id }}')">Accept Failed</button>
+                <button type="button" class="btn btn-danger btn-sm" onclick="acceptFailedPatient('{{ p.id }}')">Accept Failed</button>
               {% endif %}
             {% endif %}
           </td>
@@ -356,61 +464,74 @@
   </div>
   {% endif %}
   {% else %}
-    <p class="muted-text" style="margin-bottom:0;">No staged patients yet. Upload files and run the dry-run pipeline.</p>
+    <div class="empty-state">
+      <p class="empty-state-title">No staged patients yet</p>
+      <p>Upload clinic export files above and run the dry-run pipeline to inspect staged charts.</p>
+    </div>
   {% endif %}
 </div>
 
 <div class="card">
-  <div class="card-header" style="margin-bottom:14px;">
-    <div>
+  <div class="card-header" style="margin-bottom: 16px;">
+    <div class="card-header-main">
       <span class="eyebrow">Zero-Drop Safety Audit</span>
-      <h3 style="margin:0;">Zero-Drop Warnings &amp; Unmapped Items ({{ warnings_total }} total)</h3>
+      <h2 style="margin: 0;">Zero-Drop Warnings &amp; Unmapped Items <span class="tabular-nums">({{ warnings_total }} total)</span></h2>
     </div>
-    <form method="get" action="/ui/jobs/{{ job.id }}" class="row-actions">
-      <select name="warning_severity">
-        <option value="">All Severities</option>
-        <option value="blocking" {% if warning_severity == 'blocking' %}selected{% endif %}>blocking</option>
-        <option value="warning" {% if warning_severity == 'warning' %}selected{% endif %}>warning</option>
-        <option value="info" {% if warning_severity == 'info' %}selected{% endif %}>info</option>
-      </select>
-      <select name="warning_category">
-        <option value="">All Categories</option>
-        {% for cat in warning_categories %}
-          <option value="{{ cat }}" {% if warning_category == cat %}selected{% endif %}>{{ cat }}</option>
-        {% endfor %}
-      </select>
-      <select name="warning_page_size">
-        {% for sz in [25, 50, 100, 200] %}
-          <option value="{{ sz }}" {% if warning_page_size == sz %}selected{% endif %}>{{ sz }} / page</option>
-        {% endfor %}
-      </select>
-      <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
-      {% if warning_severity or warning_category %}
-        <a href="/ui/jobs/{{ job.id }}" class="btn btn-secondary btn-sm">Clear</a>
-      {% endif %}
-    </form>
+    <search>
+      <form method="get" action="/ui/jobs/{{ job.id }}" class="row-actions filter-bar">
+        <select name="warning_severity" aria-label="Filter by severity">
+          <option value="">All Severities</option>
+          <option value="blocking" {% if warning_severity == 'blocking' %}selected{% endif %}>blocking</option>
+          <option value="warning" {% if warning_severity == 'warning' %}selected{% endif %}>warning</option>
+          <option value="info" {% if warning_severity == 'info' %}selected{% endif %}>info</option>
+        </select>
+        <select name="warning_category" aria-label="Filter by category">
+          <option value="">All Categories</option>
+          {% for cat in warning_categories %}
+            <option value="{{ cat }}" {% if warning_category == cat %}selected{% endif %}>{{ cat }}</option>
+          {% endfor %}
+        </select>
+        <select name="warning_page_size" aria-label="Warnings per page">
+          {% for sz in [25, 50, 100, 200] %}
+            <option value="{{ sz }}" {% if warning_page_size == sz %}selected{% endif %}>{{ sz }} / page</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-secondary btn-sm">Filter</button>
+        {% if warning_severity or warning_category %}
+          <a href="/ui/jobs/{{ job.id }}" class="btn btn-ghost btn-sm">Clear</a>
+        {% endif %}
+      </form>
+    </search>
   </div>
   {% if not can_view_phi %}
-  <p class="muted-text" style="font-size:12.5px; margin-top:0;">Raw clinical warning text is redacted for non-clinical roles; only an authorized clinic clinician may view decrypted PHI.</p>
+  <p class="muted-text" style="font-size: 0.8125rem; margin-top: 0; margin-bottom: 14px;">Raw clinical warning text is redacted for non-clinical roles; only an authorized clinic clinician may view decrypted PHI.</p>
   {% endif %}
   {% if warnings %}
-  <div class="table-wrap">
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Zero-drop warnings and unmapped items">
     <table>
-      <thead><tr><th>Category</th><th>Code</th><th>Severity</th><th>Preserved Raw Text</th><th>Status</th></tr></thead>
+      <thead>
+        <tr>
+          <th scope="col">Category</th>
+          <th scope="col">Code</th>
+          <th scope="col">Severity</th>
+          <th scope="col">Preserved Raw Text</th>
+          <th scope="col">Status</th>
+        </tr>
+      </thead>
       <tbody>
         {% for w in warnings %}
         <tr>
           <td>{{ w.category }}</td>
           <td><code>{{ w.code }}</code></td>
           <td><span class="badge {% if w.severity == 'blocking' %}badge-block{% elif w.severity == 'warning' %}badge-warn{% else %}badge-ok{% endif %}">{{ w.severity }}</span></td>
-          <td style="max-width:440px; word-break:break-word;">{{ w.raw_text }}</td>
+          <td class="td-wrap">{{ w.raw_text }}</td>
           <td>
             {% if w.resolved %}
               <span class="badge badge-ok">Resolved</span>
             {% elif w.requires_duplicate_resolution %}
               <span class="badge badge-warn">Use Skip Duplicate / Keep Separate</span>
             {% elif user.role == 'clinic_clinician' %}
-              <button class="btn btn-secondary btn-sm" onclick="resolveWarning('{{ w.id }}', this)">Resolve</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="resolveWarning('{{ w.id }}', this)">Resolve</button>
             {% else %}
               <span class="badge">Open</span>
             {% endif %}
@@ -432,18 +553,29 @@
     </div>
   </div>
   {% else %}
-  <p class="muted-text">No warnings match the current filter.</p>
+  <div class="empty-state">
+    <p class="empty-state-title">No warnings match the current filter</p>
+    <p>{% if warning_severity or warning_category %}Try clearing the severity or category filter to view all recorded warnings.{% else %}No unmapped nodes or safety warnings have been logged for this job.{% endif %}</p>
+  </div>
   {% endif %}
 </div>
 
 {% if ai_suggestions %}
 <div class="card">
   <span class="eyebrow">Optional Assistance</span>
-  <h3>Clinician-Gated AI / OCR Suggestions ({{ ai_suggestions|length }})</h3>
-  <p class="muted-text" style="margin-top:0;">Strictly unverified until clinician review. Never auto-written to clinical tables.</p>
-  <div class="table-wrap">
+  <h2>Clinician-Gated AI / OCR Suggestions <span class="tabular-nums">({{ ai_suggestions|length }})</span></h2>
+  <p class="section-desc">Strictly unverified until clinician review. Never auto-written to clinical tables.</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Clinician-gated AI and OCR suggestions">
     <table>
-      <thead><tr><th>Type</th><th>Suggested Fields</th><th>Page</th><th>Confidence</th><th>Status / Action</th></tr></thead>
+      <thead>
+        <tr>
+          <th scope="col">Type</th>
+          <th scope="col">Suggested Fields</th>
+          <th scope="col">Page</th>
+          <th scope="col">Confidence</th>
+          <th scope="col">Status / Action</th>
+        </tr>
+      </thead>
       <tbody>
         {% for s in ai_suggestions %}
         <tr id="ai-row-{{ s.id }}">
@@ -455,12 +587,12 @@
               {% endfor %}
             </ul>
           </td>
-          <td>p. {{ s.source_page }}</td>
-          <td>{{ s.confidence_display }}</td>
+          <td class="tabular-nums">p. {{ s.source_page }}</td>
+          <td class="tabular-nums">{{ s.confidence_display }}</td>
           <td class="row-actions" id="ai-actions-{{ s.id }}">
             {% if s.status == 'unverified' and user.role == 'clinic_clinician' %}
-              <button class="btn btn-success btn-sm" onclick="reviewSuggestion(this, '{{ s.id }}','approved')">Approve</button>
-              <button class="btn btn-danger btn-sm" onclick="reviewSuggestion(this, '{{ s.id }}','rejected')">Reject</button>
+              <button type="button" class="btn btn-success btn-sm" onclick="reviewSuggestion(this, '{{ s.id }}','approved')">Approve</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick="reviewSuggestion(this, '{{ s.id }}','rejected')">Reject</button>
             {% else %}
               <span class="badge {% if s.status == 'approved' %}badge-ok{% elif s.status == 'rejected' %}badge-block{% endif %}">{{ s.status }}</span>
             {% endif %}

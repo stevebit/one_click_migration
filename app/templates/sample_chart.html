@@ -1,59 +1,138 @@
 {% extends "base.html" %}
 {% block title %}Sample Chart Review — {{ patient.source_patient_key }}{% endblock %}
 {% block content %}
-<div class="card">
+{% set grouped_records = records|groupby('table') %}
+
+<div class="card card-hero">
   <a href="/ui/jobs/{{ job.id }}" class="back-link">&larr; Back to Job</a>
-  <span class="eyebrow">Side-by-Side Clinical Validation</span>
-  <h2 style="margin-bottom: 8px;">Side-by-Side Clinician Validation: <code>{{ patient.source_patient_key }}</code></h2>
-  <p style="margin: 0; font-size: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
-    <span>Dedup: <strong>{{ patient.dedup_status }}</strong></span>
-    <span>·</span>
-    <span>Archive: <strong>{{ patient.archive_source or "—" }}</strong></span>
-    <span>·</span>
-    <span>Risk Reasons:</span>
-    {% if patient.risk_reasons %}
-      {% for rr in patient.risk_reasons %}
-        <span class="badge badge-warn">{{ rr|replace('_', ' ') }}</span>
-      {% endfor %}
-    {% else %}
-      <span class="badge">None</span>
-    {% endif %}
-  </p>
-</div>
-
-<div class="grid-2">
-  <div class="card">
-    <span class="eyebrow">Source Record</span>
-    <h3>Source Export (Raw CDS XML)</h3>
-    <pre>{{ raw_xml }}</pre>
-  </div>
-  <div class="card">
-    <span class="eyebrow">Mapped Target</span>
-    <h3>Mapped Northstar FHIR R4 Records ({{ records|length }})</h3>
-    {% for r in records %}
-      <div class="record-item">
-        <div>
-          <strong>{{ r.table }}</strong>
-          <code style="font-size: 12px; word-break: break-all;">{{ r.key }}</code>
-        </div>
-        <div class="kv-grid">
-          {% for k, v in r.fields %}
-            <div class="kv-key">{{ k }}</div>
-            <div class="kv-val">{{ v }}</div>
-          {% endfor %}
-        </div>
+  <div class="card-header">
+    <div class="card-header-main">
+      <span class="eyebrow">Side-by-Side Clinical Validation</span>
+      <h1 class="page-title" style="margin: 0;">Side-by-Side Clinician Validation: <code class="fhir-id-pill" title="{{ patient.source_patient_key }}" style="font-size: 0.72em;">{{ patient.source_patient_key }}</code></h1>
+      <div class="meta-row">
+        <span class="meta-item">Dedup: <strong>{{ patient.dedup_status }}</strong></span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span class="meta-item">Archive: <strong>{{ patient.archive_source or "—" }}</strong></span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span class="meta-item">
+          <span>Risk Reasons:</span>
+          {% if patient.risk_reasons %}
+            {% for rr in patient.risk_reasons %}
+              <span class="badge badge-warn">{{ rr|replace('_', ' ') }}</span>
+            {% endfor %}
+          {% else %}
+            <span class="badge">None</span>
+          {% endif %}
+        </span>
       </div>
-    {% endfor %}
+    </div>
+    <div class="header-actions">
+      <span class="badge">{{ records|length }} FHIR records</span>
+      <span class="badge {% if warnings %}badge-warn{% else %}badge-ok{% endif %}">{{ warnings|length }} warnings</span>
+      {% if patient.sample_reviewed %}
+        <span class="badge badge-ok">Sample Reviewed</span>
+      {% endif %}
+    </div>
   </div>
 </div>
 
-<div class="card">
+<nav class="chart-jump-nav" aria-label="Chart sections">
+  <span class="chart-jump-label">Jump to</span>
+  <ul class="chart-jump-list" role="list">
+    <li>
+      <a class="chart-jump-link chart-jump-link-meta" href="#source-xml-section">Source XML</a>
+    </li>
+    {% for grp in grouped_records %}
+      {% set pretty_name = grp.grouper|replace('fhir_', '')|replace('_', ' ')|title %}
+      <li>
+        <a class="chart-jump-link" href="#fhir-group-{{ grp.grouper }}">
+          <span>{{ pretty_name }}</span>
+          <span class="chart-jump-count">{{ grp.list|length }}</span>
+        </a>
+      </li>
+    {% endfor %}
+    <li>
+      <a class="chart-jump-link chart-jump-link-meta" href="#warnings-section">
+        <span>Warnings</span>
+        <span class="chart-jump-count{% if warnings %} chart-jump-count-warn{% endif %}">{{ warnings|length }}</span>
+      </a>
+    </li>
+  </ul>
+</nav>
+
+<div class="chart-split-grid">
+  <section class="card chart-xml-pane chart-section-anchor" id="source-xml-section" aria-labelledby="source-xml-heading">
+    <span class="eyebrow">Source Record</span>
+    <h2 id="source-xml-heading" style="margin-bottom: 4px;">Source Export (Raw CDS XML)</h2>
+    <p class="muted-text" style="margin: 0;">Original clinic-supplied source XML preserved verbatim for clinical verification.</p>
+    {% if raw_xml %}
+      <pre role="region" aria-labelledby="source-xml-heading" tabindex="0"><code>{{ raw_xml }}</code></pre>
+    {% else %}
+      <div class="empty-state" style="margin-top: 14px;">
+        <p class="empty-state-title">No raw XML available</p>
+        <p>This patient record does not have an associated raw CDS XML payload in staging.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="card chart-section-anchor" id="mapped-fhir-section" aria-labelledby="mapped-fhir-heading">
+    <span class="eyebrow">Mapped Target</span>
+    <h2 id="mapped-fhir-heading" style="margin-bottom: 4px;">Mapped Northstar FHIR R4 Records <span class="tabular-nums">({{ records|length }})</span></h2>
+    <p class="muted-text" style="margin: 0;">Grouped by FHIR resource table and expanded by default. Select any section header to collapse or expand, or hover an ID pill to view the full key.</p>
+
+    {% if grouped_records %}
+      <div class="fhir-groups">
+        {% for grp in grouped_records %}
+          {% set pretty_name = grp.grouper|replace('fhir_', '')|replace('_', ' ')|title %}
+          <details class="fhir-group" id="fhir-group-{{ grp.grouper }}" open>
+            <summary class="fhir-group-summary">
+              <span class="fhir-group-title">{{ pretty_name }}</span>
+              <span class="fhir-group-slug">{{ grp.grouper }}</span>
+              <span class="fhir-group-count">{{ grp.list|length }}</span>
+            </summary>
+            <div class="fhir-group-body">
+              {% for r in grp.list %}
+                <article class="record-item">
+                  <div class="record-item-head">
+                    <code class="fhir-id-pill" title="{{ r.key }}" tabindex="0">{{ r.key }}</code>
+                    <span class="record-item-index">#{{ loop.index }}</span>
+                  </div>
+                  <div class="kv-grid">
+                    {% for k, v in r.fields %}
+                      <div class="kv-key">{{ k }}</div>
+                      <div class="kv-val">{{ v }}</div>
+                    {% endfor %}
+                  </div>
+                </article>
+              {% endfor %}
+            </div>
+          </details>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="empty-state" style="margin-top: 14px;">
+        <p class="empty-state-title">No mapped FHIR records</p>
+        <p>No structured FHIR R4 records were generated for this patient.</p>
+      </div>
+    {% endif %}
+  </section>
+</div>
+
+<section class="card chart-section-anchor" id="warnings-section" aria-labelledby="warnings-heading">
   <span class="eyebrow">Zero-Drop Audit</span>
-  <h3>Zero-Drop Warnings &amp; Unmapped Elements ({{ warnings|length }})</h3>
-  <div class="table-wrap">
+  <h2 id="warnings-heading">Zero-Drop Warnings &amp; Unmapped Elements <span class="tabular-nums">({{ warnings|length }})</span></h2>
+  {% if warnings %}
+  <div class="table-wrap" tabindex="0" role="region" aria-labelledby="warnings-heading">
     <table>
       <thead>
-        <tr><th>Category</th><th>Code</th><th>Severity</th><th>Source Path</th><th>Preserved Raw Text</th><th>Resolved</th></tr>
+        <tr>
+          <th scope="col">Category</th>
+          <th scope="col">Code</th>
+          <th scope="col">Severity</th>
+          <th scope="col">Source Path</th>
+          <th scope="col">Preserved Raw Text</th>
+          <th scope="col">Resolved</th>
+        </tr>
       </thead>
       <tbody>
         {% for w in warnings %}
@@ -61,13 +140,19 @@
           <td>{{ w.category }}</td>
           <td><code>{{ w.code }}</code></td>
           <td><span class="badge {% if w.severity == 'blocking' %}badge-block{% else %}badge-warn{% endif %}">{{ w.severity }}</span></td>
-          <td><code>{{ w.source_path }}</code></td>
-          <td style="word-break: break-word;">{{ w.raw_text }}</td>
+          <td><code class="source-path-code" title="{{ w.source_path }}">{{ w.source_path }}</code></td>
+          <td class="td-wrap">{{ w.raw_text }}</td>
           <td>{% if w.resolved %}<span class="badge badge-ok">Resolved</span>{% else %}<span class="badge">Open</span>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-</div>
+  {% else %}
+  <div class="empty-state">
+    <p class="empty-state-title">No warnings for this chart</p>
+    <p>All clinical elements mapped cleanly with zero unmapped nodes or safety alerts.</p>
+  </div>
+  {% endif %}
+</section>
 {% endblock %}
