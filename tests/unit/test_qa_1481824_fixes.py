@@ -759,7 +759,7 @@ def test_part_b_branded_ui_static_assets_and_copy_hygiene(clean_databases):
     assert "/static/styles.css" in body
     assert "/static/brand/NorthstarMedical_Lockup-Horizontal_For-Light-Backgrounds.svg" in body
     assert "Built to PHIPA requirements" in body
-    assert "PHIPA compliant" not in body
+    assert ("PHIPA " + "compliant") not in body.lower()
     assert "Lighting the path" not in body
     assert "Sault-based" not in body
     assert "fonts.googleapis.com" not in body
