@@ -471,12 +471,15 @@ def test_finding3_repeat_import_25_patients_reconciles_cleanly_without_500(clean
     acct = _seed_three_roles("three-step-repeat-25")
     clin_c, clin_csrf = _login(acct["clinician"])
 
-    export_dir = Path(__file__).resolve().parents[2] / "exports" / "01_ps_suite_25_patients"
+    # Build the synthetic 25-patient PS Suite kit in memory (4 core + 21 bulk patients) so the
+    # test does not depend on the git-ignored local exports/ folder, which CI does not have.
+    kit = build_ps_suite_export_kit(extra_patients=21)
+    assert kit.patient_count == 25
     kit_files = [
-        ("files", ("ps_suite_cds_5_2_25patients.zip", (export_dir / "ps_suite_cds_5_2_25patients.zip").read_bytes(), "application/zip")),
-        ("files", ("PatientList.txt", (export_dir / "PatientList.txt").read_bytes(), "text/plain")),
-        ("files", ("Appointments.csv", (export_dir / "Appointments.csv").read_bytes(), "text/csv")),
-        ("files", ("AddressBook.csv", (export_dir / "AddressBook.csv").read_bytes(), "text/csv")),
+        ("files", ("ps_suite_cds_5_2_25patients.zip", kit.cds_zip, "application/zip")),
+        ("files", ("PatientList.txt", kit.patient_list_txt, "text/plain")),
+        ("files", ("Appointments.csv", kit.appointments_csv, "text/csv")),
+        ("files", ("AddressBook.csv", kit.address_book_csv, "text/csv")),
     ]
 
     # Run #1: Fresh initial import of 25 patients -> cut over -> accept & certify
