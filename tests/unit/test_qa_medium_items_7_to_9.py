@@ -39,7 +39,7 @@ from app.core.secrets import (
 from app.core.staging_wipe import WipeBlockedError, confirm_staging_destruction, execute_staging_wipe
 from app.core.upload import store_original_file
 from app.core.validator import record_cutover_signoff, record_final_acceptance
-from app.db.session import enclave_conn, staging_conn
+from app.db.session import close_pools, enclave_conn, staging_conn
 from app.main import app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -350,6 +350,10 @@ def _destruction_columns() -> set[str]:
 
 def test_item7_alembic_0004_upgrade_and_downgrade_are_clean(clean_databases):
     new_cols = {"key_purge_verified", "key_purge_verified_at", "key_purge_error"}
+    # Discard pooled connections before DDL so stale psycopg3 prepared plans cannot
+    # survive Alembic downgrade/upgrade (which drops and re-adds columns in 0005/0006,
+    # changing RETURNING * result types on fresh databases).
+    close_pools()
     try:
         down = _alembic("downgrade", "0003_staging_key_separation")
         assert down.returncode == 0, down.stderr
@@ -369,6 +373,7 @@ def test_item7_alembic_0004_upgrade_and_downgrade_are_clean(clean_databases):
         assert _alembic("upgrade", "head").returncode == 0
     finally:
         _alembic("upgrade", "head")
+        close_pools()
 
 
 # ===========================================================================
