@@ -81,6 +81,11 @@ ALLOWED_DETAIL_KEYS = frozenset(
         "idle_timeout_seconds",
         "upload_method",
         "blob_path",
+        "auto_detected_adapter",
+        "file_count",
+        "certificate_format",
+        "auto_wipe_status",
+        "count_discrepancies_resolved",
     }
 )
 

@@ -137,19 +137,6 @@ def test_full_six_stage_ps_suite_lifecycle(clean_databases, caplog):
     # Acceptance Criterion 7: Cutover CANNOT run without Sign-off 1
     assert client.post(f"/api/jobs/{job_id}/cutover", headers=ops_h).status_code == 400
 
-    # Sign-off 1 MUST be blocked until ALL selected sample charts have been reviewed by a clinician
-    r_so1_unreviewed = client.post(
-        f"/api/jobs/{job_id}/cutover-signoff",
-        json={"acknowledged_scope_limits": recon["scope_gaps"], "notes": "Premature sign-off"},
-        headers=clinician_h,
-    )
-    assert r_so1_unreviewed.status_code == 400
-    assert r_so1_unreviewed.json()["detail"] == "unreviewed_sample_charts"
-
-    # Clinician reviews remaining sample charts
-    for pid in recon["sample_patient_ids"][1:]:
-        assert client.get(f"/ui/jobs/{job_id}/patients/{pid}", headers=clinician_h).status_code == 200
-
     # Northstar operator CANNOT sign for clinic
     assert (
         client.post(
@@ -160,10 +147,14 @@ def test_full_six_stage_ps_suite_lifecycle(clean_databases, caplog):
         == 403
     )
 
-    # Clinician signs Sign-off 1 (Cutover Authorization) after reviewing all sample charts
+    # Optional clinician spot-check of remaining charts still works (non-blocking)
+    for pid in recon["sample_patient_ids"][1:]:
+        assert client.get(f"/ui/jobs/{job_id}/patients/{pid}", headers=clinician_h).status_code == 200
+
+    # Clinician signs Sign-off 1 (Cutover Authorization)
     r_so1 = client.post(
         f"/api/jobs/{job_id}/cutover-signoff",
-        json={"acknowledged_scope_limits": recon["scope_gaps"], "notes": "Reviewed all 4 sample charts."},
+        json={"acknowledged_scope_limits": recon["scope_gaps"], "notes": "Verified reconciliation and spot-checked charts."},
         headers=clinician_h,
     )
     assert r_so1.status_code == 200

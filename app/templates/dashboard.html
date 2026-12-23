@@ -1,10 +1,6 @@
 {% extends "base.html" %}
-{% block title %}Clinic Migration Portal — Northstar Medical{% endblock %}
+{% block title %}Clinic Migration — Northstar Medical{% endblock %}
 {% block content %}
-<div class="notice">
-  <strong>Guided Drop-Your-Export Workflow:</strong> Upload clinic-initiated exports (OntarioMD CDS 5.1/5.2 XML + supplemental CSV/TXT or Bulk PDF archive). "One-click" applies to the post-sign-off cutover step into the clinic's dedicated Northstar enclave.
-</div>
-
 {% if not user %}
 <div class="card auth-card">
   <div class="auth-mark-wrap" aria-hidden="true">
@@ -16,11 +12,8 @@
       height="28"
     />
   </div>
-  <span class="eyebrow">Clinic Access</span>
-  <h1>Sign In (Named Account Required)</h1>
-  <p class="muted-text" style="margin-top: 0; margin-bottom: 20px;">
-    Sign in with your clinic clinician, staff, or operator account to manage staging dry-runs and enclave cutovers.
-  </p>
+  <h1>Sign in</h1>
+  <p class="muted-text" style="margin: 0 0 24px;">Clinic Migration Portal</p>
   <form id="login-form" onsubmit="handleLogin(event)">
     <div class="form-field">
       <label class="form-label" for="login-email">Email</label>
@@ -49,121 +42,244 @@
         style="width: 100%;"
       />
     </div>
-    <button type="submit" class="btn btn-primary btn-block" style="margin-top: 6px;">Sign In</button>
+    <button type="submit" class="btn btn-primary btn-lg btn-block" style="margin-top: 8px;">Sign In</button>
   </form>
-  <div class="auth-demo-box">
-    <strong>Local demo accounts (after running seed):</strong><br />
-    <code>dr.demo@clinic.test</code> · <code>staff.demo@clinic.test</code> · <code>ops.demo@northstar.test</code><br />
-    Password: <code>DemoPassword123!</code>
-  </div>
+  <details class="audit-drawer-subtle" style="margin-top: 20px;">
+    <summary>Local demo accounts</summary>
+    <div class="auth-demo-box">
+      <code>dr.demo@clinic.test</code> · <code>staff.demo@clinic.test</code> · <code>ops.demo@northstar.test</code><br />
+      Password: <code>DemoPassword123!</code>
+    </div>
+  </details>
 </div>
 {% else %}
-<div class="page-intro">
-  <span class="eyebrow">Migration Workspace</span>
-  <h1>Ontario Clinic Migrations</h1>
-  <p>Start a new isolated staging job or resume validation, clinician sign-off, and cutover for active clinic runs.</p>
-</div>
+<!-- Compact 3-Step Flow Indicator -->
+<nav class="step-strip" aria-label="3-step migration flow">
+  <ol class="stepper stepper-3 stepper-compact" role="list">
+    <li class="stepper-step is-current" aria-current="step">
+      <span class="stepper-num" aria-hidden="true">1</span>
+      <span class="stepper-label"><span class="visually-hidden">Current step: </span>1. Drop Export</span>
+    </li>
+    <li class="stepper-step">
+      <span class="stepper-num" aria-hidden="true">2</span>
+      <span class="stepper-label">2. Verify &amp; Cut Over</span>
+    </li>
+    <li class="stepper-step">
+      <span class="stepper-num" aria-hidden="true">3</span>
+      <span class="stepper-label">3. Live &amp; Certified</span>
+    </li>
+  </ol>
+</nav>
 
-<div class="grid-2">
-  <div class="card">
-    <span class="eyebrow">New Migration</span>
-    <h2>Start New Migration Job</h2>
-    <form id="create-job-form" onsubmit="handleCreateJob(event)">
-      <div class="form-field">
-        <label class="form-label" for="job-clinic">Clinic</label>
-        <select id="job-clinic" name="clinic_id" required style="width: 100%;">
-          {% for c in clinics %}
-          <option value="{{ c.id }}">{{ c.name }} ({{ c.slug }})</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div class="form-field">
-        <label class="form-label" for="job-adapter">Source EMR Adapter</label>
-        <select id="job-adapter" name="adapter_name" style="width: 100%;">
-          {% for a in adapters %}
-          <option value="{{ a.name }}">{{ a.display_name }} ({{ a.name }})</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div class="form-field">
-        <label class="form-label" for="job-mode">Migration Mode</label>
-        <select id="job-mode" name="mode" style="width: 100%;">
-          <option value="initial">Initial Full Migration</option>
-          <option value="delta">Delta Cutover Upsert</option>
-          <option value="bulk_pdf">Bulk PDF Chart Fallback</option>
-        </select>
-      </div>
-      <button type="submit" class="btn btn-primary" style="margin-top: 4px;">Create Migration Job</button>
-    </form>
-  </div>
-
-  <div class="card">
-    <span class="eyebrow">Activity</span>
-    <h2>Recent Migration Jobs <span class="tabular-nums">({{ jobs|length }})</span></h2>
-    {% if jobs %}
-    <div class="table-wrap" tabindex="0" role="region" aria-label="Recent migration jobs">
-      <table>
-        <thead>
-          <tr>
-            <th scope="col">Job</th>
-            <th scope="col">Adapter</th>
-            <th scope="col">Mode</th>
-            <th scope="col">Status</th>
-            <th scope="col"><span class="visually-hidden">Action</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for j in jobs %}
-          <tr>
-            <td><code title="{{ j.id }}">{{ j.id|string|truncate(10, True, '') }}</code></td>
-            <td>{{ j.adapter_name }}</td>
-            <td>{{ j.mode }}</td>
-            <td><span class="badge {% if j.status in ['cut_over','accepted','wiped'] %}badge-ok{% elif j.status in ['failed','rejected'] %}badge-block{% else %}badge-warn{% endif %}">{{ j.status }}</span></td>
-            <td class="td-actions"><a class="btn btn-secondary btn-sm" href="/ui/jobs/{{ j.id }}">Open</a></td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+<!-- Step 1 Hero Drop Card -->
+<section class="card card-airy drop-hero-card">
+  <div class="drop-hero-top">
+    <div>
+      <h1 class="page-title" style="margin: 0;">Drop your EMR export</h1>
+      <p class="muted-text" style="margin: 6px 0 0;">Auto-detects your Ontario EMR and reconciles every record.</p>
+    </div>
+    {% if user.role == 'northstar_operator' and clinics|length > 1 %}
+    <div class="clinic-picker-inline">
+      <label class="visually-hidden" for="drop-clinic-select">Target Clinic</label>
+      <select id="drop-clinic-select" aria-label="Target clinic">
+        {% for c in clinics %}
+        <option value="{{ c.id }}" {% if c.id|string == default_clinic_id %}selected{% endif %}>{{ c.name }}</option>
+        {% endfor %}
+      </select>
     </div>
     {% else %}
-    <div class="empty-state">
-      <p class="empty-state-title">No migration jobs yet</p>
-      <p>Create a new staging job on the left to upload clinic export files and run a dry-run.</p>
-    </div>
+    <input type="hidden" id="drop-clinic-id" value="{{ default_clinic_id }}" />
+    {% if clinics %}
+    <span class="clinic-chip">{{ clinics[0].name }}</span>
+    {% endif %}
     {% endif %}
   </div>
-</div>
-{% endif %}
 
-<div class="card">
-  <span class="eyebrow">Ontario EMR Coverage</span>
-  <h2>Supported Ontario EMR Adapters</h2>
-  <div class="table-wrap" tabindex="0" role="region" aria-label="Supported Ontario EMR adapters">
+  <!-- Drag-and-Drop Dropzone -->
+  <div
+    id="drop-export-zone"
+    class="dropzone dropzone-airy"
+    tabindex="0"
+    role="button"
+    aria-label="Drop clinic export files here or press Enter to browse files"
+  >
+    <input
+      type="file"
+      id="drop-export-input"
+      multiple
+      accept=".zip,.csv,.txt,.pdf,.xml,.json"
+      class="visually-hidden"
+      aria-label="Select clinic export files"
+    />
+    <div class="dropzone-icon" aria-hidden="true">
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none">
+        <circle cx="18" cy="18" r="18" fill="currentColor" fill-opacity="0.1"/>
+        <path d="M18 23.5V12.5M18 12.5L13.5 17M18 12.5L22.5 17" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M11.5 25H24.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </div>
+    <div class="dropzone-title">Drop clinic export files here</div>
+    <p class="dropzone-subtitle">CDS XML ZIP, supplemental CSV/TXT, or Bulk PDF archive</p>
+    <div class="dropzone-actions">
+      <button type="button" id="btn-browse-export" class="btn btn-primary btn-lg">Choose Export Files</button>
+    </div>
+  </div>
+
+  <!-- Guided Balloon Tooltip for Step 1 -->
+  <div
+    id="coachmark-step1"
+    class="coachmark-balloon"
+    popover="manual"
+    role="status"
+    data-coachmark-key="ns_coachmark_step1_drop"
+    data-coachmark-target="#btn-browse-export"
+    data-coachmark-placement="bottom"
+    hidden
+  >
+    <span class="coachmark-dot" aria-hidden="true"></span>
+    <span class="coachmark-text">Drop your EMR export files here</span>
+    <button type="button" class="coachmark-close" data-coachmark-dismiss aria-label="Dismiss tip">&times;</button>
+  </div>
+
+  <!-- Auto-Running Progress State -->
+  <div id="drop-progress-card" class="drop-progress-card" hidden>
+    <div class="drop-progress-head">
+      <span class="spinner" aria-hidden="true"></span>
+      <div>
+        <strong id="drop-progress-title">Analyzing export…</strong>
+        <div id="drop-progress-status" class="muted-text" role="status" aria-live="polite">
+          Auto-detecting EMR adapter…
+        </div>
+      </div>
+    </div>
+    <progress id="drop-progress-bar" class="ns-progress" max="100" value="18" aria-label="Migration dry-run progress"></progress>
+    <div id="drop-progress-files" class="drop-file-chips"></div>
+    <ol class="drop-milestones" aria-label="Automated processing stages">
+      <li id="ms-detect" class="is-active">1. Detect EMR</li>
+      <li id="ms-upload">2. Malware scan</li>
+      <li id="ms-reconcile">3. Zero-drop map</li>
+    </ol>
+  </div>
+
+  <!-- Compact Optional Override Picker (shown ONLY if detection is ambiguous) -->
+  <div id="drop-override-panel" class="drop-override-panel" hidden>
+    <h2 style="margin: 0 0 4px;">Confirm source EMR</h2>
+    <p id="override-reason-text" class="muted-text" style="margin: 0;"></p>
+    <div class="override-grid">
+      <div class="form-field" style="margin-bottom: 0;">
+        <label class="form-label" for="override-adapter">Source EMR</label>
+        <select id="override-adapter" style="width: 100%;">
+          {% for a in adapters %}
+          <option value="{{ a.name }}">{{ a.display_name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-field" style="margin-bottom: 0;">
+        <label class="form-label" for="override-mode">Mode</label>
+        <select id="override-mode" style="width: 100%;">
+          <option value="initial">Initial Migration</option>
+          <option value="delta">Delta Upsert</option>
+          <option value="bulk_pdf">Bulk PDF Fallback</option>
+        </select>
+      </div>
+    </div>
+    <div id="override-file-list" class="override-file-list"></div>
+    <div class="row-actions" style="margin-top: 16px;">
+      <button type="button" id="btn-confirm-override" class="btn btn-primary" onclick="confirmOverrideAndRun()">Continue</button>
+      <button type="button" class="btn btn-secondary" onclick="resetDropzone()">Cancel</button>
+    </div>
+  </div>
+
+  <details class="audit-drawer-subtle" style="margin-top: 16px;">
+    <summary>Dry-run options</summary>
+    <div class="advanced-disclosure-body">
+      <label class="check-label">
+        <input type="checkbox" id="drop-enable-ai" />
+        <span>Enable optional clinician-gated OCR/AI recall suggestions</span>
+      </label>
+    </div>
+  </details>
+</section>
+
+<!-- Recent Migrations -->
+{% if jobs %}
+<section class="card card-airy">
+  <h2 style="margin: 0 0 16px;">Recent migrations <span class="muted-count tabular-nums">{{ jobs|length }}</span></h2>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Recent migration jobs">
     <table>
       <thead>
         <tr>
-          <th scope="col">Adapter</th>
-          <th scope="col">EMR Platform</th>
-          <th scope="col">Source System</th>
-          <th scope="col">Ontario Coverage</th>
+          <th scope="col">Migration</th>
+          <th scope="col">Source EMR</th>
+          <th scope="col">Stage</th>
+          <th scope="col"><span class="visually-hidden">Action</span></th>
         </tr>
       </thead>
       <tbody>
-        {% for a in adapters %}
+        {% for j in jobs %}
+        {% set is_certified = (j.status == 'wiped' and j.destruction_status == 'destruction_confirmed') %}
         <tr>
-          <td><code>{{ a.name }}</code></td>
-          <td><strong>{{ a.display_name }}</strong></td>
-          <td><code>{{ a.source_system }}</code></td>
-          <td>{{ a.market_share_note }}</td>
+          <td><code title="{{ j.id }}">{{ j.id|string|truncate(8, True, '') }}</code></td>
+          <td>{{ j.adapter_name }} <span class="muted-text">· {{ j.mode }}</span></td>
+          <td>
+            {% if is_certified %}
+              <span class="badge badge-ok">Live &amp; Certified</span>
+            {% elif j.status == 'cut_over' %}
+              <span class="badge badge-ok">Live in Enclave</span>
+            {% elif j.status in ['accepted', 'wiped'] %}
+              <span class="badge badge-warn">Finalizing</span>
+            {% elif j.status in ['awaiting_signoff', 'approved', 'cutting_over'] %}
+              <span class="badge badge-warn">Verify &amp; Cut Over</span>
+            {% elif j.status in ['failed', 'rejected', 'rolled_back'] %}
+              <span class="badge badge-block">{{ j.status }}</span>
+            {% else %}
+              <span class="badge">{{ j.status }}</span>
+            {% endif %}
+          </td>
+          <td class="td-actions" style="text-align: right;">
+            <a class="btn btn-secondary btn-sm" href="/ui/jobs/{{ j.id }}">Open</a>
+          </td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-</div>
+</section>
+{% endif %}
+{% endif %}
+
+<!-- Progressive Disclosure: Supported Ontario EMRs -->
+<details class="audit-drawer{% if not user %} audit-drawer-auth{% endif %}">
+  <summary class="audit-drawer-summary">Supported Ontario EMRs ({{ adapters|length }})</summary>
+  <div class="audit-drawer-body">
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Supported Ontario EMR adapters">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Platform</th>
+            <th scope="col">Adapter</th>
+            <th scope="col">Coverage</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in adapters %}
+          <tr>
+            <td><strong>{{ a.display_name }}</strong></td>
+            <td><code>{{ a.name }}</code></td>
+            <td>{{ a.market_share_note }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</details>
 
 <script>
 const NEXT_URL = {{ (next_url or '')|tojson }};
+let _pendingFiles = [];
+let _dropBusy = false;
+
 async function handleLogin(e) {
   e.preventDefault();
   const res = await fetch('/api/auth/login', {
@@ -186,23 +302,282 @@ async function handleLogin(e) {
   }
 }
 
-async function handleCreateJob(e) {
-  e.preventDefault();
-  const res = await fetch('/api/jobs', {
-    method: 'POST',
-    headers: csrfHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      clinic_id: document.getElementById('job-clinic').value,
-      adapter_name: document.getElementById('job-adapter').value,
-      mode: document.getElementById('job-mode').value
-    })
+function getSelectedClinicId() {
+  const sel = document.getElementById('drop-clinic-select');
+  if (sel) return sel.value;
+  const hid = document.getElementById('drop-clinic-id');
+  return hid ? hid.value : '';
+}
+
+function setMilestone(stage) {
+  const map = { detect: 0, upload: 1, reconcile: 2 };
+  const activeIdx = map[stage] ?? 0;
+  ['ms-detect', 'ms-upload', 'ms-reconcile'].forEach((id, idx) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.toggle('is-done', idx < activeIdx);
+    el.classList.toggle('is-active', idx === activeIdx);
   });
-  const data = await res.json();
-  if (res.ok) {
-    window.location.href = '/ui/jobs/' + data.id;
-  } else {
-    showToast(data.detail || 'Could not create job', false);
+}
+
+function renderFileChips(files, detectedFiles = null) {
+  const wrap = document.getElementById('drop-progress-files');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const list = detectedFiles || files.map(f => ({ filename: f.name, role: '' }));
+  list.forEach(item => {
+    const span = document.createElement('span');
+    span.className = 'badge';
+    span.textContent = item.role ? `${item.filename} (${item.role})` : item.filename;
+    wrap.appendChild(span);
+  });
+}
+
+function resetDropzone() {
+  _pendingFiles = [];
+  _dropBusy = false;
+  const zone = document.getElementById('drop-export-zone');
+  const prog = document.getElementById('drop-progress-card');
+  const ov = document.getElementById('drop-override-panel');
+  const inp = document.getElementById('drop-export-input');
+  if (zone) zone.hidden = false;
+  if (prog) prog.hidden = true;
+  if (ov) ov.hidden = true;
+  if (inp) inp.value = '';
+}
+
+function showOverridePicker(detection) {
+  const zone = document.getElementById('drop-export-zone');
+  const prog = document.getElementById('drop-progress-card');
+  const ov = document.getElementById('drop-override-panel');
+  if (zone) zone.hidden = true;
+  if (prog) prog.hidden = true;
+  if (ov) ov.hidden = false;
+
+  const reasonEl = document.getElementById('override-reason-text');
+  if (reasonEl) reasonEl.textContent = detection.adapter_reason || 'Confirm source EMR and file roles.';
+  const adSel = document.getElementById('override-adapter');
+  if (adSel && detection.adapter_name) adSel.value = detection.adapter_name;
+  const modeSel = document.getElementById('override-mode');
+  if (modeSel && detection.mode) modeSel.value = detection.mode;
+
+  const listWrap = document.getElementById('override-file-list');
+  if (listWrap) {
+    listWrap.innerHTML = '';
+    const roleOptions = [
+      ['cds_zip', 'CDS XML ZIP'],
+      ['patient_list_csv', 'Patient List (.txt/.csv)'],
+      ['appointments_csv', 'Appointments (.csv)'],
+      ['address_book_csv', 'Address Book (.csv)'],
+      ['bulk_pdf_zip', 'Bulk PDF ZIP'],
+      ['chr_json_zip', 'TELUS CHR JSON ZIP'],
+      ['chart_pdf', 'Chart PDF'],
+      ['other', 'Other']
+    ];
+    (detection.files || []).forEach(df => {
+      const row = document.createElement('div');
+      row.className = 'override-file-row';
+      const strong = document.createElement('strong');
+      strong.textContent = df.filename;
+      const sel = document.createElement('select');
+      sel.className = 'override-file-role';
+      sel.dataset.filename = df.filename;
+      sel.setAttribute('aria-label', `File role for ${df.filename}`);
+      roleOptions.forEach(([val, label]) => {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = label;
+        if (val === df.role) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      row.appendChild(strong);
+      row.appendChild(sel);
+      listWrap.appendChild(row);
+    });
   }
 }
+
+async function executeDropAndRun(files, overrides = {}) {
+  const zone = document.getElementById('drop-export-zone');
+  const prog = document.getElementById('drop-progress-card');
+  const ov = document.getElementById('drop-override-panel');
+  const titleEl = document.getElementById('drop-progress-title');
+  const statusEl = document.getElementById('drop-progress-status');
+  const barEl = document.getElementById('drop-progress-bar');
+
+  if (zone) zone.hidden = true;
+  if (ov) ov.hidden = true;
+  if (prog) prog.hidden = false;
+
+  setMilestone('upload');
+  if (titleEl) {
+    const emrLabel = overrides.adapterDisplayName ? `${overrides.adapterDisplayName} — ` : '';
+    titleEl.textContent = `${emrLabel}Running dry-run…`;
+  }
+  if (statusEl) statusEl.textContent = `Scanning ${files.length} file(s) and reconciling FHIR R4…`;
+  if (barEl) barEl.value = 55;
+
+  const fd = new FormData();
+  files.forEach(f => fd.append('files', f, f.name));
+  const cid = getSelectedClinicId();
+  if (cid) fd.append('clinic_id', cid);
+  if (overrides.adapterOverride) fd.append('adapter_override', overrides.adapterOverride);
+  if (overrides.modeOverride) fd.append('mode_override', overrides.modeOverride);
+  if (overrides.fileRoleOverrides && Object.keys(overrides.fileRoleOverrides).length > 0) {
+    fd.append('file_role_overrides', JSON.stringify(overrides.fileRoleOverrides));
+  }
+  const aiEl = document.getElementById('drop-enable-ai');
+  if (aiEl && aiEl.checked) fd.append('enable_ai_suggestions', 'true');
+
+  setTimeout(() => {
+    if (_dropBusy && barEl && barEl.value < 84) {
+      setMilestone('reconcile');
+      barEl.value = 84;
+    }
+  }, 600);
+
+  try {
+    const res = await fetch('/api/jobs/drop-and-run', {
+      method: 'POST',
+      headers: csrfHeaders(),
+      body: fd
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.redirect_url) {
+      if (barEl) barEl.value = 100;
+      if (statusEl) statusEl.textContent = 'Ready — opening verification…';
+      window.location.href = data.redirect_url;
+      return;
+    }
+    if (data.redirect_url && data.job_id) {
+      window.location.href = data.redirect_url;
+      return;
+    }
+    resetDropzone();
+    showToast(formatErrorMessage(data.detail || 'Could not process dropped export files.'), false, 10000);
+  } catch (err) {
+    resetDropzone();
+    showToast('Network error while uploading export. Please try again.', false);
+  }
+}
+
+async function handleFilesDropped(fileList) {
+  if (_dropBusy) return;
+  const files = Array.from(fileList || []).filter(f => f && f.name && !f.name.startsWith('._') && f.name.toLowerCase() !== '.ds_store');
+  if (!files.length) return;
+
+  _dropBusy = true;
+  _pendingFiles = files;
+
+  const balloon = document.getElementById('coachmark-step1');
+  if (balloon) balloon.hidden = true;
+
+  const zone = document.getElementById('drop-export-zone');
+  const prog = document.getElementById('drop-progress-card');
+  const titleEl = document.getElementById('drop-progress-title');
+  const statusEl = document.getElementById('drop-progress-status');
+  const barEl = document.getElementById('drop-progress-bar');
+
+  if (zone) zone.hidden = true;
+  if (prog) prog.hidden = false;
+  setMilestone('detect');
+  if (titleEl) titleEl.textContent = 'Detecting source EMR…';
+  if (statusEl) statusEl.textContent = `Inspecting ${files.length} file(s)…`;
+  if (barEl) barEl.value = 22;
+  renderFileChips(files);
+
+  const detectFd = new FormData();
+  files.forEach(f => detectFd.append('files', f, f.name));
+
+  try {
+    const detRes = await fetch('/api/jobs/detect', {
+      method: 'POST',
+      headers: csrfHeaders(),
+      body: detectFd
+    });
+    const det = await detRes.json().catch(() => ({}));
+    if (!detRes.ok) {
+      resetDropzone();
+      showToast(formatErrorMessage(det.detail || 'Could not inspect dropped files.'), false);
+      return;
+    }
+    renderFileChips(files, det.files);
+    if (det.requires_override_prompt) {
+      _dropBusy = false;
+      showOverridePicker(det);
+      return;
+    }
+    await executeDropAndRun(files, {
+      adapterDisplayName: det.adapter_display_name || det.adapter_name
+    });
+  } catch (err) {
+    resetDropzone();
+    showToast('Network error while inspecting export. Please try again.', false);
+  }
+}
+
+async function confirmOverrideAndRun() {
+  if (!_pendingFiles.length || _dropBusy) return;
+  _dropBusy = true;
+  const adSel = document.getElementById('override-adapter');
+  const modeSel = document.getElementById('override-mode');
+  const roleOverrides = {};
+  document.querySelectorAll('.override-file-role').forEach(sel => {
+    if (sel.dataset.filename) roleOverrides[sel.dataset.filename] = sel.value;
+  });
+  await executeDropAndRun(_pendingFiles, {
+    adapterOverride: adSel ? adSel.value : null,
+    adapterDisplayName: adSel ? adSel.options[adSel.selectedIndex]?.text : null,
+    modeOverride: modeSel ? modeSel.value : null,
+    fileRoleOverrides: roleOverrides
+  });
+}
+
+(function initDropzone() {
+  const zone = document.getElementById('drop-export-zone');
+  const input = document.getElementById('drop-export-input');
+  const browseBtn = document.getElementById('btn-browse-export');
+  if (!zone || !input) return;
+
+  if (browseBtn) {
+    browseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      input.click();
+    });
+  }
+  zone.addEventListener('click', () => input.click());
+  zone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      input.click();
+    }
+  });
+  input.addEventListener('change', (e) => {
+    if (e.target.files && e.target.files.length) {
+      handleFilesDropped(e.target.files);
+    }
+  });
+
+  ['dragenter', 'dragover'].forEach(evt => {
+    zone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.add('is-dragover');
+    });
+  });
+  ['dragleave', 'dragend', 'drop'].forEach(evt => {
+    zone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.remove('is-dragover');
+    });
+  });
+  zone.addEventListener('drop', (e) => {
+    const dt = e.dataTransfer;
+    if (dt && dt.files && dt.files.length) {
+      handleFilesDropped(dt.files);
+    }
+  });
+})();
 </script>
 {% endblock %}

@@ -14,6 +14,7 @@ COPY pyproject.toml alembic.ini ./
 COPY alembic ./alembic
 COPY app ./app
 COPY schemas ./schemas
+COPY tests ./tests
 
 RUN pip install --no-cache-dir -e ".[dev,azure]"
 

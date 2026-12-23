@@ -6,7 +6,10 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import tempfile
+import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -23,7 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app import __version__
 from app.adapters import ADAPTERS
 from app.config import get_settings
-from app.core.archive import generate_completion_certificate_pdf
+from app.core.archive import build_certificate_payload, generate_completion_certificate_pdf
 from app.core.audit import log_safe_event, write_staging_audit
 from app.core.auth import (
     CSRF_COOKIE_NAME,
@@ -44,6 +47,9 @@ from app.core.auth import (
     revoke_session,
     verify_csrf_for_cookie_request,
 )
+from app.core.autodetect import detect_export_kit, is_ignorable_upload_filename
+from app.core.cds_parser import UnsafeXMLError
+from app.core.chart_preview import build_patient_preview_card, select_featured_patient_ids
 from app.core.cutover_writer import PreflightError, RollbackBlockedError, execute_cutover, rollback_batch
 from app.core.encryption import FieldEncryptor
 from app.core.jobs import (
@@ -58,6 +64,7 @@ from app.core.jobs import (
 from app.core.pipeline import run_dry_run_pipeline
 from app.core.staging_wipe import (
     WipeBlockedError,
+    auto_finalize_accepted_job,
     confirm_staging_destruction,
     count_quarantined_dicom_files,
     execute_staging_wipe,
@@ -79,6 +86,7 @@ from app.core.upload import (
     get_storage,
     init_chunked_upload,
     prepare_sas_upload,
+    sanitize_blob_filename,
     save_upload_chunk_from_path,
     store_original_file_from_path,
     validate_file_role,
@@ -91,6 +99,7 @@ from app.core.validator import (
     mark_sample_chart_reviewed,
     record_cutover_signoff,
     record_final_acceptance,
+    resolve_count_discrepancy,
     resolve_duplicate_patient,
 )
 from app.db.session import enclave_conn_for_clinic, staging_conn
@@ -399,9 +408,240 @@ class AcceptFailedPatientRequest(BaseModel):
     reason_code: str = "clinician_accepted_failed_patient"
 
 
+class ResolveCountDiscrepancyRequest(BaseModel):
+    reason: str
+
+
+class ApproveAndCutoverRequest(BaseModel):
+    acknowledged_scope_limits: list[str] = []
+    notes: str | None = None
+
+
+class AcceptAndCertifyRequest(BaseModel):
+    notes: str | None = None
+
+
 class ConfirmDestructionRequest(BaseModel):
     confirm_key_purged: bool = False
     confirm_backup_retention_expired: bool = False
+
+
+def _humanize_job_error(error_code: str | None, failed_stage_label: str) -> str:
+    """Convert a technical job error_code into a clear, strictly PHI-free explanation."""
+    raw = (error_code or "").strip()
+    if not raw:
+        return f"{failed_stage_label} did not complete. Review the audit details or retry with a verified clinic export."
+    exact = {
+        "malware_detected": "Security scan blocked an uploaded file because a malware signature was detected.",
+        "malware_scanner_unavailable": "Malware scanning service is temporarily unavailable; upload was halted fail-closed.",
+        "zip_slip": "Archive rejected because it contains unsafe directory traversal paths.",
+        "zip_bomb": "Archive rejected because it exceeds safe extraction size or compression ratio limits.",
+        "invalid_zip_archive": "Uploaded archive is corrupted or not a valid ZIP file.",
+        "missing_cds_zip_upload": "No OntarioMD CDS XML archive (.zip) was found in the dropped export kit.",
+        "bulk_pdf_requires_zip_and_patient_list": "Bulk PDF migration requires both a PDF Charts ZIP and a Patient List CSV/TXT.",
+        "unsafe_xml_entity": "XML file was blocked because it contains prohibited DTD or XML entity declarations.",
+        "signoff_hash_mismatch_or_missing": "Staged data changed after clinician sign-off. Re-verify and approve cutover again.",
+        "valid_clinician_signoff_required": "A valid clinic clinician authorization is required before enclave cutover.",
+        "enclave_clinic_identity_mismatch": "Target enclave clinic binding does not match this clinic. Cutover halted fail-closed.",
+        "duplicate_patient_email_in_staging": "Two staged patients share the same email address. Resolve the duplicate before cutover.",
+        "duplicate_patient_email_in_enclave": "A staged patient email conflicts with a different patient already in the enclave.",
+        "cutover_unique_violation": "A unique constraint conflict occurred while writing to the clinic enclave.",
+        "cutover_db_error": "A database error occurred while writing to the clinic enclave. No partial batch was left active.",
+        "unresolved_failed_patients": "One or more failed patient files must be resolved before cutover can proceed.",
+    }
+    if raw in exact:
+        return exact[raw]
+    if raw.startswith("post_cutover_reconciliation_failed:"):
+        parts = raw.split(":")
+        tbl = parts[1] if len(parts) > 1 else "records"
+        counts = parts[2].replace("_vs_", " vs ") if len(parts) > 2 else ""
+        return f"Post-cutover enclave reconciliation mismatch on {tbl} ({counts}). The cutover batch was halted safely."
+    if raw.startswith("missing_enclave_table:") or raw.startswith("missing_provenance_columns:"):
+        return f"Target clinic enclave schema preflight check failed ({raw}). Contact Northstar operations."
+    if raw.startswith("malware_"):
+        return f"Security scan rejected the export ({raw})."
+    return f"{failed_stage_label} failed ({raw})."
+
+
+def _compute_three_step_state(
+    job: dict[str, Any],
+    destruction_record: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute the 3-step stepper state (1. Drop Export -> 2. Verify & Cut Over -> 3. Live & Certified).
+
+    On failed jobs, highlights the actual failed stage using job.last_stable_status (and error_code)
+    and produces a clear PHI-free error banner message.
+    """
+    st = str(job.get("status") or "uploaded")
+    last_stable = str(job.get("last_stable_status") or "")
+    err_code = str(job.get("error_code") or "")
+    destruction_confirmed = bool(
+        st == "wiped" and destruction_record and destruction_record.get("status") == "destruction_confirmed"
+    )
+
+    failed_step: int | None = None
+    failed_stage_label = ""
+    failed_error_message = ""
+
+    if st in {"failed", "rejected"}:
+        if last_stable in {"cut_over", "accepted"} or err_code.startswith(("wipe_", "staging_key_purge", "enclave_")):
+            failed_step = 3
+            failed_stage_label = "Step 3 — Live & Certified"
+            steps = {1: "done", 2: "done", 3: "error"}
+        elif (
+            last_stable in {"awaiting_signoff", "approved", "cutting_over", "rolled_back"}
+            or err_code.startswith(
+                ("cutover_", "post_cutover_", "signoff_", "duplicate_patient_email", "missing_enclave_", "enclave_clinic_")
+            )
+        ):
+            failed_step = 2
+            failed_stage_label = "Step 2 — Verify & Cut Over"
+            steps = {1: "done", 2: "error", 3: "pending"}
+        else:
+            failed_step = 1
+            failed_stage_label = "Step 1 — Drop Export & Dry-Run"
+            steps = {1: "error", 2: "pending", 3: "pending"}
+        failed_error_message = _humanize_job_error(err_code, failed_stage_label)
+    elif st == "rolled_back":
+        steps = {1: "done", 2: "error", 3: "pending"}
+    elif destruction_confirmed:
+        steps = {1: "done", 2: "done", 3: "done"}
+    elif st in {"cut_over", "accepted", "wiped"}:
+        steps = {1: "done", 2: "done", 3: "current"}
+    elif st in {"awaiting_signoff", "approved", "cutting_over"}:
+        steps = {1: "done", 2: "current", 3: "pending"}
+    else:
+        steps = {1: "current", 2: "pending", 3: "pending"}
+
+    return {
+        "steps": steps,
+        "failed_step": failed_step,
+        "failed_stage_label": failed_stage_label,
+        "failed_error_message": failed_error_message,
+        "destruction_confirmed": destruction_confirmed,
+    }
+
+
+def _resolve_clinic_for_drop(
+    conn: Any,
+    user: AuthenticatedUser,
+    requested_clinic_id: str | None,
+) -> UUID:
+    """Auto-infer the clinic from the logged-in user (or validate operator selection)."""
+    if user.role != "northstar_operator":
+        if not user.clinic_id:
+            raise HTTPException(status_code=403, detail="clinic_scope_missing")
+        if requested_clinic_id:
+            try:
+                req_uuid = UUID(requested_clinic_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="invalid_clinic_id") from exc
+            enforce_clinic_scope(user, req_uuid)
+            return req_uuid
+        return user.clinic_id
+
+    # Operator: use requested clinic_id if given, otherwise first configured clinic
+    with conn.cursor() as cur:
+        if requested_clinic_id:
+            try:
+                req_uuid = UUID(requested_clinic_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="invalid_clinic_id") from exc
+            cur.execute("SELECT id FROM public.migration_clinics WHERE id = %s", (str(req_uuid),))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="clinic_not_found")
+            return UUID(str(row["id"]))
+        cur.execute("SELECT id FROM public.migration_clinics ORDER BY name LIMIT 1")
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail="no_clinics_configured")
+        return UUID(str(row["id"]))
+
+
+async def _stream_uploads_to_tempdir(
+    files: list[UploadFile],
+    temp_dir: Path,
+    *,
+    max_upload_bytes: int,
+) -> list[tuple[str, Path, int, str]]:
+    """Stream multipart UploadFiles to disk with size-cap enforcement and SHA-256 hashing."""
+    staged: list[tuple[str, Path, int, str]] = []
+    for idx, up in enumerate(files):
+        orig_name = up.filename or f"upload_{idx}.bin"
+        try:
+            if is_ignorable_upload_filename(orig_name):
+                continue
+            safe_leaf = sanitize_blob_filename(orig_name, fallback=f"upload_{idx}.bin")
+            dest = temp_dir / f"{idx:04d}_{safe_leaf}"
+            hasher = hashlib.sha256()
+            size_bytes = 0
+            with open(dest, "wb") as out_fh:
+                while True:
+                    chunk = await up.read(STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    size_bytes += len(chunk)
+                    if size_bytes > max_upload_bytes:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail="payload_too_large",
+                        )
+                    hasher.update(chunk)
+                    out_fh.write(chunk)
+            staged.append((orig_name, dest, size_bytes, hasher.hexdigest()))
+        finally:
+            await up.close()
+    return staged
+
+
+def _load_certified_payload(
+    conn: Any,
+    job_id: UUID,
+    user: AuthenticatedUser,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify job clinic scope and destruction_confirmed gate, then build PHI-free certificate payload."""
+    job = get_job(conn, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job_not_found")
+    enforce_clinic_scope(user, job["clinic_id"])
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT name FROM public.migration_clinics WHERE id = %s",
+            (str(job["clinic_id"]),),
+        )
+        clinic_row = cur.fetchone()
+        clinic_name = str(clinic_row["name"]) if clinic_row and clinic_row.get("name") else ""
+        cur.execute(
+            "SELECT signoff_type, signed_at FROM public.migration_signoffs WHERE job_id = %s",
+            (str(job_id),),
+        )
+        signoffs = {r["signoff_type"]: str(r["signed_at"]) for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT status, blobs_deleted, rows_deleted, key_purged, key_purge_verified,
+                   backup_retention_expired, staging_key_scope, requested_at, confirmed_at
+            FROM public.migration_destruction_records
+            WHERE job_id = %s
+            ORDER BY requested_at DESC
+            LIMIT 1
+            """,
+            (str(job_id),),
+        )
+        dest_row = cur.fetchone()
+    dest = dict(dest_row) if dest_row else None
+    if job["status"] != "wiped" or not dest or dest.get("status") != "destruction_confirmed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="certificate_requires_destruction_confirmed",
+        )
+    payload = build_certificate_payload(
+        job=job,
+        signoffs=signoffs,
+        destruction=dest,
+        clinic_name=clinic_name,
+    )
+    return job, payload
 
 
 def _enforce_job_uploadable(job: dict[str, Any]) -> None:
@@ -633,19 +873,275 @@ def api_create_job(
     return {"id": str(job["id"]), "status": job["status"], "adapter_name": job["adapter_name"], "mode": job["mode"]}
 
 
+@app.post("/api/jobs/detect")
+async def api_detect_export_kit(
+    files: list[UploadFile] = File(...),
+    adapter_override: str | None = Form(default=None),
+    mode_override: str | None = Form(default=None),
+    user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
+) -> dict[str, Any]:
+    """Inspect dropped export files (filenames, CSV headers, bounded XML headers) to auto-detect EMR and roles."""
+    settings = get_settings()
+    if adapter_override and adapter_override not in ADAPTERS:
+        raise HTTPException(status_code=400, detail="unknown_adapter")
+    if mode_override and mode_override not in {"initial", "delta", "bulk_pdf"}:
+        raise HTTPException(status_code=400, detail="invalid_mode")
+
+    base_scratch = Path(settings.scratch_dir)
+    base_scratch.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix="detect_", dir=str(base_scratch)))
+    try:
+        staged = await _stream_uploads_to_tempdir(
+            files, temp_dir, max_upload_bytes=settings.max_upload_bytes
+        )
+        if not staged:
+            raise HTTPException(status_code=400, detail="no_files_uploaded")
+        detection = detect_export_kit(
+            [(name, path) for name, path, _, _ in staged],
+            adapter_override=adapter_override or None,
+            mode_override=mode_override or None,
+        )
+        return detection.to_dict()
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@app.post("/api/jobs/drop-and-run")
+async def api_drop_and_run(
+    files: list[UploadFile] = File(...),
+    clinic_id: str | None = Form(default=None),
+    adapter_override: str | None = Form(default=None),
+    mode_override: str | None = Form(default=None),
+    file_role_overrides: str | None = Form(default=None),
+    enable_ai_suggestions: bool = Form(default=False),
+    background: bool = Form(default=False),
+    user: AuthenticatedUser = Depends(require_roles("clinic_uploader", "clinic_clinician", "northstar_operator")),
+) -> dict[str, Any]:
+    """Step 1 Drop Export: auto-infer clinic, detect EMR + file roles, create job, upload, and immediately dry-run."""
+    settings = get_settings()
+    if adapter_override and adapter_override not in ADAPTERS:
+        raise HTTPException(status_code=400, detail="unknown_adapter")
+    if mode_override and mode_override not in {"initial", "delta", "bulk_pdf"}:
+        raise HTTPException(status_code=400, detail="invalid_mode")
+
+    parsed_role_overrides: dict[str, str] = {}
+    if file_role_overrides and file_role_overrides.strip():
+        try:
+            raw_map = json.loads(file_role_overrides)
+            if not isinstance(raw_map, dict):
+                raise ValueError("file_role_overrides must be a JSON object")
+            for fname, role in raw_map.items():
+                validate_file_role(str(role))
+                parsed_role_overrides[str(fname)] = str(role)
+        except (ValueError, SecurityScanError) as exc:
+            raise HTTPException(status_code=400, detail=f"invalid_file_role_overrides:{exc}") from exc
+
+    base_scratch = Path(settings.scratch_dir)
+    base_scratch.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix="drop_run_", dir=str(base_scratch)))
+    try:
+        staged = await _stream_uploads_to_tempdir(
+            files, temp_dir, max_upload_bytes=settings.max_upload_bytes
+        )
+        if not staged:
+            raise HTTPException(status_code=400, detail="no_files_uploaded")
+
+        detection = detect_export_kit(
+            [(name, path) for name, path, _, _ in staged],
+            adapter_override=adapter_override or None,
+            mode_override=mode_override or None,
+            file_role_overrides=parsed_role_overrides,
+        )
+        if not detection.files:
+            raise HTTPException(status_code=400, detail="no_files_uploaded")
+
+        # Pair each detected file with its streamed temp file
+        staged_by_index = list(zip(detection.files, staged))
+        loose_xml_items = [(df, item) for df, item in staged_by_index if df.is_loose_xml]
+        regular_items = [(df, item) for df, item in staged_by_index if not df.is_loose_xml]
+
+        upload_queue: list[tuple[str, str, Path, int, str]] = []
+        if loose_xml_items:
+            bundle_path = temp_dir / "cds_export_bundle.zip"
+            with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for df, (orig_name, fpath, _, _) in loose_xml_items:
+                    member_name = sanitize_blob_filename(orig_name, fallback="patient.xml")
+                    zf.write(fpath, arcname=member_name)
+            b_bytes = bundle_path.read_bytes()
+            upload_queue.append(
+                (
+                    "cds_zip",
+                    "cds_export_bundle.zip",
+                    bundle_path,
+                    len(b_bytes),
+                    hashlib.sha256(b_bytes).hexdigest(),
+                )
+            )
+        for df, (orig_name, fpath, size_bytes, digest) in regular_items:
+            upload_queue.append((df.role, orig_name, fpath, size_bytes, digest))
+
+        with staging_conn() as sconn:
+            resolved_clinic_id = _resolve_clinic_for_drop(sconn, user, clinic_id)
+            job = create_job(
+                sconn,
+                clinic_id=resolved_clinic_id,
+                adapter_name=detection.adapter_name,
+                mode=detection.mode,
+                created_by=user.id,
+                actor_role=user.role,
+            )
+            job_id = job["id"]
+            try:
+                for role, orig_name, fpath, size_bytes, digest in upload_queue:
+                    validate_upload_before_store(
+                        sconn,
+                        job_id=job_id,
+                        file_role=role,
+                        original_filename=orig_name,
+                        file_path=fpath,
+                        sha256=digest,
+                    )
+                    store_original_file_from_path(
+                        sconn,
+                        job_id=job_id,
+                        clinic_id=resolved_clinic_id,
+                        file_role=role,
+                        original_filename=orig_name,
+                        file_path=fpath,
+                        size_bytes=size_bytes,
+                        sha256=digest,
+                        uploaded_by=user.id,
+                        actor_role=user.role,
+                        upload_method="drop_export",
+                    )
+                write_staging_audit(
+                    sconn,
+                    clinic_id=resolved_clinic_id,
+                    job_id=job_id,
+                    event_type="drop_export_started",
+                    action="drop_and_run",
+                    resource_type="migration_job",
+                    resource_id=str(job_id),
+                    actor_id=user.id,
+                    actor_role=user.role,
+                    details={
+                        "auto_detected_adapter": detection.adapter_name,
+                        "adapter_name": detection.adapter_name,
+                        "mode": detection.mode,
+                        "file_count": len(upload_queue),
+                    },
+                )
+                sconn.commit()
+            except DuplicateUploadError as exc:
+                sconn.rollback()
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            except PayloadTooLargeError as exc:
+                sconn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="payload_too_large",
+                ) from exc
+            except (SecurityScanError, ValueError) as exc:
+                sconn.rollback()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            if background:
+                updated = queue_dry_run(
+                    sconn,
+                    job_id=job_id,
+                    enable_ai_suggestions=enable_ai_suggestions,
+                    actor_id=user.id,
+                    actor_role=user.role,
+                )
+                sconn.commit()
+                return {
+                    "job_id": str(job_id),
+                    "status": updated["status"],
+                    "detection": detection.to_dict(),
+                    "redirect_url": f"/ui/jobs/{job_id}",
+                }
+
+            try:
+                with enclave_conn_for_clinic(sconn, resolved_clinic_id) as econn:
+                    report = run_dry_run_pipeline(
+                        sconn,
+                        econn,
+                        job_id=job_id,
+                        actor_id=user.id,
+                        actor_role=user.role,
+                        enable_ai_suggestions=enable_ai_suggestions,
+                    )
+            except (SecurityScanError, UnsafeXMLError, ValueError) as exc:
+                sconn.rollback()
+                if isinstance(exc, SecurityScanError):
+                    err_code = exc.reason_code
+                elif isinstance(exc, UnsafeXMLError):
+                    err_code = exc.code
+                else:
+                    err_code = str(exc) or type(exc).__name__
+                try:
+                    cur_job = get_job(sconn, job_id)
+                    if cur_job and cur_job["status"] not in {"failed", "awaiting_signoff"}:
+                        transition_job(
+                            sconn,
+                            job_id=job_id,
+                            to_status="failed",
+                            actor_id=user.id,
+                            actor_role=user.role,
+                            error_code=err_code,
+                        )
+                        sconn.commit()
+                except Exception:
+                    sconn.rollback()
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "detail": err_code,
+                        "job_id": str(job_id),
+                        "status": "failed",
+                        "detection": detection.to_dict(),
+                        "redirect_url": f"/ui/jobs/{job_id}",
+                    },
+                )
+
+            refreshed = get_job(sconn, job_id)
+            return {
+                "job_id": str(job_id),
+                "status": refreshed["status"] if refreshed else "awaiting_signoff",
+                "detection": detection.to_dict(),
+                "reconciliation": report,
+                "redirect_url": f"/ui/jobs/{job_id}",
+            }
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 @app.get("/api/jobs/{job_id}")
 def api_get_job(job_id: UUID, user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
     with staging_conn() as conn:
         job = get_job(conn, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="job_not_found")
-    enforce_clinic_scope(user, job["clinic_id"])
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        enforce_clinic_scope(user, job["clinic_id"])
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status, confirmed_at
+                FROM public.migration_destruction_records
+                WHERE job_id = %s
+                ORDER BY requested_at DESC
+                LIMIT 1
+                """,
+                (str(job_id),),
+            )
+            dest = cur.fetchone()
     return {
         "id": str(job["id"]),
         "clinic_id": str(job["clinic_id"]),
         "adapter_name": job["adapter_name"],
         "mode": job["mode"],
         "status": job["status"],
+        "last_stable_status": job.get("last_stable_status"),
         "enable_ai_suggestions": bool(job.get("enable_ai_suggestions", False)),
         "cutover_requested": bool(job.get("cutover_requested", False)),
         "mapper_version": job["mapper_version"],
@@ -653,6 +1149,9 @@ def api_get_job(job_id: UUID, user: AuthenticatedUser = Depends(get_current_user
         "reconciliation": job["reconciliation_json"],
         "manifest": job["manifest_json"],
         "error_code": job["error_code"],
+        "auto_accept_window_days": get_settings().auto_accept_window_days,
+        "destruction_status": dest["status"] if dest else None,
+        "destruction_confirmed": bool(dest and dest["status"] == "destruction_confirmed"),
     }
 
 
@@ -1259,6 +1758,132 @@ def api_review_ai_suggestion(
     return {"id": str(row["id"]), "status": row["status"]}
 
 
+@app.post("/api/jobs/{job_id}/resolve-count-discrepancy")
+def api_resolve_count_discrepancy(
+    job_id: UUID,
+    body: ResolveCountDiscrepancyRequest,
+    user: AuthenticatedUser = Depends(require_roles("clinic_clinician")),
+) -> dict[str, Any]:
+    with staging_conn() as conn:
+        try:
+            res = resolve_count_discrepancy(conn, job_id=job_id, reason=body.reason, user=user)
+            conn.commit()
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return res
+
+
+@app.get("/api/jobs/{job_id}/patients/{patient_staging_id}/preview")
+def api_patient_preview_card(
+    job_id: UUID,
+    patient_staging_id: UUID,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Clinician-only JSON side-by-side preview card for the Step 2 spot-check drawer."""
+    if not can_view_decrypted_phi(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="clinical_role_required_for_phi",
+        )
+    storage = get_storage()
+    with staging_conn() as conn:
+        job = get_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        enforce_clinic_scope(user, job["clinic_id"], allow_operator=False)
+        if job["status"] == "wiped":
+            raise HTTPException(status_code=409, detail="staging_wiped")
+        stg_encryptor = FieldEncryptor.for_staging_clinic_id(
+            conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True, read_only=True
+        )
+        enclave_encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
+        card = build_patient_preview_card(
+            conn,
+            job=job,
+            patient_staging_id=patient_staging_id,
+            storage=storage,
+            staging_encryptor=stg_encryptor,
+            enclave_encryptor=enclave_encryptor,
+            is_duplicate_code_fn=is_duplicate_patient_warning_code,
+        )
+        if not card:
+            raise HTTPException(status_code=404, detail="patient_not_found")
+        mark_sample_chart_reviewed(conn, job_id=job_id, patient_staging_id=patient_staging_id, user=user)
+        write_staging_audit(
+            conn,
+            clinic_id=job["clinic_id"],
+            job_id=job_id,
+            event_type="sample_chart_viewed",
+            action="view_decrypted_phi",
+            resource_type="migration_patient",
+            resource_id=str(patient_staging_id),
+            actor_id=user.id,
+            actor_role=user.role,
+            details={
+                "view_type": "spot_check_drawer",
+                "patient_ref": str(patient_staging_id),
+                "decrypted_record_count": card["total_records"],
+                "decrypted_warning_count": len(card["warnings"]),
+            },
+        )
+        conn.commit()
+    return card
+
+
+@app.post("/api/jobs/{job_id}/approve-and-cutover")
+def api_approve_and_cutover(
+    job_id: UUID,
+    body: ApproveAndCutoverRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Step 2 atomic clinician-only action: log cutover attestation, pin hash/mapper, and run enclave cutover."""
+    with staging_conn() as sconn:
+        try:
+            signoff = record_cutover_signoff(
+                sconn,
+                job_id=job_id,
+                user=user,
+                acknowledged_scope_limits=body.acknowledged_scope_limits,
+                notes=body.notes,
+                enforce_probable_duplicates_and_counts=True,
+            )
+            sconn.commit()
+        except ValueError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job = get_job(sconn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        try:
+            with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
+                cutover_res = execute_cutover(
+                    sconn,
+                    econn,
+                    job_id=job_id,
+                    actor_id=user.id,
+                    actor_role=user.role,
+                )
+        except JobAlreadyProcessingError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409, detail="job_already_processing") from exc
+        except (PreflightError, IllegalStateTransitionError, SecurityScanError, ValueError) as exc:
+            sconn.rollback()
+            detail = exc.reason_code if isinstance(exc, SecurityScanError) else str(exc)
+            raise HTTPException(status_code=400, detail=detail) from exc
+        except RuntimeError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "job_id": str(job_id),
+        "status": "cut_over",
+        "signoff_id": str(signoff["id"]),
+        "staged_data_hash": signoff["staged_data_hash"],
+        "cutover": cutover_res,
+    }
+
+
 @app.post("/api/jobs/{job_id}/cutover-signoff")
 def api_cutover_signoff(
     job_id: UUID,
@@ -1310,9 +1935,13 @@ def api_execute_cutover(
         except JobAlreadyProcessingError as exc:
             sconn.rollback()
             raise HTTPException(status_code=409, detail="job_already_processing") from exc
-        except (PreflightError, IllegalStateTransitionError, ValueError) as exc:
+        except (PreflightError, IllegalStateTransitionError, SecurityScanError, ValueError) as exc:
             sconn.rollback()
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            detail = exc.reason_code if isinstance(exc, SecurityScanError) else str(exc)
+            raise HTTPException(status_code=400, detail=detail) from exc
+        except RuntimeError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     return result
 
 
@@ -1336,6 +1965,52 @@ def api_rollback(
             sconn.rollback()
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     return result
+
+
+@app.post("/api/jobs/{job_id}/accept-and-certify")
+def api_accept_and_certify(
+    job_id: UUID,
+    body: AcceptAndCertifyRequest | None = None,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Step 3 clinician-only action: Accept Migration + automatic verified Stage 6 wipe, key purge, and certification."""
+    notes = body.notes if body is not None else "Clinician accepted live enclave migration."
+    with staging_conn() as sconn:
+        try:
+            signoff = record_final_acceptance(sconn, job_id=job_id, user=user, notes=notes)
+            sconn.commit()
+        except ValueError as exc:
+            sconn.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job = get_job(sconn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="job_not_found")
+        with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
+            fin = auto_finalize_accepted_job(
+                sconn,
+                econn,
+                job_id=job_id,
+                actor_id=user.id,
+                actor_role=user.role,
+            )
+    confirmed = bool(fin.get("destruction_confirmed", False))
+    return {
+        "job_id": str(job_id),
+        "signoff_id": str(signoff["id"]),
+        "status": fin["status"],
+        "auto_wipe_status": fin["auto_wipe_status"],
+        "blocker_code": fin.get("blocker_code"),
+        "destruction_status": fin["destruction_status"],
+        "destruction_confirmed": confirmed,
+        "key_purged": bool(fin.get("key_purged", False)),
+        "key_purge_verified": bool(fin.get("key_purge_verified", False)),
+        "blobs_deleted": int(fin.get("blobs_deleted") or 0),
+        "rows_deleted": int(fin.get("rows_deleted") or 0),
+        "confirmed_at": fin.get("confirmed_at"),
+        "certificate_pdf_url": f"/api/jobs/{job_id}/certificate.pdf" if confirmed else None,
+        "certificate_json_url": f"/api/jobs/{job_id}/certificate.json" if confirmed else None,
+    }
 
 
 @app.post("/api/jobs/{job_id}/final-acceptance")
@@ -1441,33 +2116,56 @@ def api_confirm_destruction(
 @app.get("/api/jobs/{job_id}/certificate.pdf")
 def api_certificate(job_id: UUID, user: AuthenticatedUser = Depends(get_current_user)) -> Response:
     with staging_conn() as conn:
-        job = get_job(conn, job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="job_not_found")
-        enforce_clinic_scope(user, job["clinic_id"])
-        with conn.cursor() as cur:
-            cur.execute("SELECT signoff_type, signed_at FROM public.migration_signoffs WHERE job_id = %s", (str(job_id),))
-            signoffs = {r["signoff_type"]: str(r["signed_at"]) for r in cur.fetchall()}
-            cur.execute("SELECT status FROM public.migration_destruction_records WHERE job_id = %s ORDER BY requested_at DESC LIMIT 1", (str(job_id),))
-            dest = cur.fetchone()
-    recon = job.get("reconciliation_json") or {}
-    pdf_bytes = generate_completion_certificate_pdf(
-        {
-            "job_id": str(job["id"]),
-            "clinic_id": str(job["clinic_id"]),
-            "adapter_name": job["adapter_name"],
-            "status": job["status"],
-            "mapper_version": job["mapper_version"],
-            "staged_data_hash": job["staged_data_hash"],
-            "patient_count": recon.get("parsed_patients", 0),
-            "records_written": sum((recon.get("domain_counts") or {}).values()),
-            "warnings_count": sum((recon.get("warning_counts") or {}).values()),
-            "cutover_signoff_at": signoffs.get("cutover_authorization", "Pending"),
-            "final_acceptance_at": signoffs.get("final_acceptance", "Pending"),
-            "destruction_status": dest["status"] if dest else "Not wiped",
-        }
+        job, payload = _load_certified_payload(conn, job_id, user)
+        write_staging_audit(
+            conn,
+            clinic_id=job["clinic_id"],
+            job_id=job_id,
+            event_type="certificate_downloaded",
+            action="download_certificate_pdf",
+            resource_type="migration_certificate",
+            resource_id=str(job_id),
+            actor_id=user.id,
+            actor_role=user.role,
+            details={
+                "certificate_format": "pdf",
+                "destruction_status": payload["destruction_status"],
+                "destruction_confirmed": True,
+            },
+        )
+        conn.commit()
+    pdf_bytes = generate_completion_certificate_pdf(payload)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="northstar-audit-destruction-certificate-{job_id}.pdf"'
+        },
     )
-    return Response(content=pdf_bytes, media_type="application/pdf")
+
+
+@app.get("/api/jobs/{job_id}/certificate.json")
+def api_certificate_json(job_id: UUID, user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+    with staging_conn() as conn:
+        job, payload = _load_certified_payload(conn, job_id, user)
+        write_staging_audit(
+            conn,
+            clinic_id=job["clinic_id"],
+            job_id=job_id,
+            event_type="certificate_downloaded",
+            action="download_certificate_json",
+            resource_type="migration_certificate",
+            resource_id=str(job_id),
+            actor_id=user.id,
+            actor_role=user.role,
+            details={
+                "certificate_format": "json",
+                "destruction_status": payload["destruction_status"],
+                "destruction_confirmed": True,
+            },
+        )
+        conn.commit()
+    return payload
 
 
 # --- Clinician Validation & Migration Progress Web UI ---
@@ -1488,6 +2186,8 @@ def ui_login(request: Request, next: str | None = Query(default=None)):
             "user": None,
             "csrf_token": "",
             "clinics": [],
+            "default_clinic_id": "",
+            "auto_accept_window_days": get_settings().auto_accept_window_days,
             "jobs": [],
             "next_url": safe_next,
         },
@@ -1506,17 +2206,41 @@ def ui_dashboard(request: Request) -> HTMLResponse:
                     cur.execute("SELECT id, slug, name FROM public.migration_clinics ORDER BY name")
                     clinics = [dict(r) for r in cur.fetchall()]
                     cur.execute(
-                        "SELECT id, clinic_id, adapter_name, mode, status, created_at FROM public.migration_jobs ORDER BY created_at DESC LIMIT 25"
+                        """
+                        SELECT j.id, j.clinic_id, j.adapter_name, j.mode, j.status, j.last_stable_status,
+                               j.error_code, j.created_at,
+                               (
+                                   SELECT d.status FROM public.migration_destruction_records d
+                                   WHERE d.job_id = j.id
+                                   ORDER BY d.requested_at DESC LIMIT 1
+                               ) AS destruction_status
+                        FROM public.migration_jobs j
+                        ORDER BY j.created_at DESC
+                        LIMIT 25
+                        """
                     )
                     jobs = [dict(r) for r in cur.fetchall()]
                 else:
                     cur.execute("SELECT id, slug, name FROM public.migration_clinics WHERE id = %s", (str(user.clinic_id),))
                     clinics = [dict(r) for r in cur.fetchall()]
                     cur.execute(
-                        "SELECT id, clinic_id, adapter_name, mode, status, created_at FROM public.migration_jobs WHERE clinic_id = %s ORDER BY created_at DESC LIMIT 25",
+                        """
+                        SELECT j.id, j.clinic_id, j.adapter_name, j.mode, j.status, j.last_stable_status,
+                               j.error_code, j.created_at,
+                               (
+                                   SELECT d.status FROM public.migration_destruction_records d
+                                   WHERE d.job_id = j.id
+                                   ORDER BY d.requested_at DESC LIMIT 1
+                               ) AS destruction_status
+                        FROM public.migration_jobs j
+                        WHERE j.clinic_id = %s
+                        ORDER BY j.created_at DESC
+                        LIMIT 25
+                        """,
                         (str(user.clinic_id),),
                     )
                     jobs = [dict(r) for r in cur.fetchall()]
+    default_clinic_id = str(clinics[0]["id"]) if clinics else (str(user.clinic_id) if (user and user.clinic_id) else "")
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
@@ -1526,6 +2250,8 @@ def ui_dashboard(request: Request) -> HTMLResponse:
             "user": user,
             "csrf_token": user.csrf_token if user else "",
             "clinics": clinics,
+            "default_clinic_id": default_clinic_id,
+            "auto_accept_window_days": get_settings().auto_accept_window_days,
             "jobs": jobs,
         },
     )
@@ -1555,6 +2281,12 @@ def ui_job_detail(
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
         with conn.cursor() as cur:
+            cur.execute(
+                "SELECT name FROM public.migration_clinics WHERE id = %s",
+                (str(job["clinic_id"]),),
+            )
+            clinic_row = cur.fetchone()
+            clinic_name = str(clinic_row["name"]) if clinic_row and clinic_row.get("name") else ""
             cur.execute(
                 """
                 SELECT p.id, p.source_patient_key, p.parse_status, p.dedup_status, p.duplicate_resolution,
@@ -1652,9 +2384,42 @@ def ui_job_detail(
             )
             suggestion_rows = cur.fetchall()
 
+            # Exception-only blocking queue + non-blocking warning summary by category
+            cur.execute(
+                """
+                SELECT id, patient_staging_id, clinical_category, warning_code, severity, source_path,
+                       encrypted_raw_text, resolved
+                FROM public.migration_warnings
+                WHERE job_id = %s
+                  AND resolved = false
+                  AND (severity = 'blocking' OR warning_code = 'patient_probable_duplicate')
+                ORDER BY CASE severity WHEN 'blocking' THEN 0 ELSE 1 END, created_at, id
+                """,
+                (str(job_id),),
+            )
+            blocking_warning_rows = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT clinical_category, severity, count(*) AS cnt
+                FROM public.migration_warnings
+                WHERE job_id = %s AND severity != 'blocking'
+                GROUP BY clinical_category, severity
+                ORDER BY count(*) DESC, clinical_category ASC
+                """,
+                (str(job_id),),
+            )
+            non_blocking_summary_rows = cur.fetchall()
+
             # Never instantiate or decrypt staging PHI for non-clinical roles (and skip on wiped/empty jobs).
+            should_load_featured = bool(
+                allow_phi
+                and job["status"] not in {"uploaded", "queued_dry_run", "scanned", "parsed", "mapped", "wiped"}
+                and len(all_patients) > 0
+            )
             encryptor: FieldEncryptor | None = None
-            if allow_phi and (warning_rows or suggestion_rows):
+            enclave_encryptor: FieldEncryptor | None = None
+            if allow_phi and (warning_rows or blocking_warning_rows or suggestion_rows or should_load_featured):
                 try:
                     encryptor = FieldEncryptor.for_staging_clinic_id(
                         conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True, read_only=True
@@ -1666,6 +2431,11 @@ def ui_job_detail(
                         error_type=type(exc).__name__,
                     )
                     encryptor = None
+                if should_load_featured and encryptor is not None:
+                    try:
+                        enclave_encryptor = FieldEncryptor.for_clinic_id(conn, job["clinic_id"])
+                    except Exception:
+                        enclave_encryptor = None
 
             warnings = [
                 {
@@ -1693,6 +2463,52 @@ def ui_job_detail(
                 }
                 for w in warning_rows
             ]
+
+            blocking_warnings_queue = [
+                {
+                    "id": str(w["id"]),
+                    "patient_staging_id": str(w["patient_staging_id"]) if w.get("patient_staging_id") else None,
+                    "category": w["clinical_category"],
+                    "code": w["warning_code"],
+                    "severity": w["severity"],
+                    "source_path": w["source_path"],
+                    "raw_text": (
+                        _safe_decrypt_warning_text(
+                            encryptor,
+                            w["encrypted_raw_text"],
+                            job_id=job_id,
+                            warning_id=w["id"],
+                        )
+                        if (allow_phi and encryptor is not None)
+                        else (
+                            UNREADABLE_WARNING_PLACEHOLDER
+                            if allow_phi
+                            else REDACTED_PHI_PLACEHOLDER
+                        )
+                    ),
+                    "requires_duplicate_resolution": is_duplicate_patient_warning_code(w["warning_code"]),
+                }
+                for w in blocking_warning_rows
+            ]
+
+            featured_charts: list[dict[str, Any]] = []
+            featured_ids: list[str] = []
+            if should_load_featured and encryptor is not None and enclave_encryptor is not None:
+                featured_ids = select_featured_patient_ids(conn, job_id, limit=3)
+                storage_inst = get_storage()
+                for fpid in featured_ids:
+                    card = build_patient_preview_card(
+                        conn,
+                        job=job,
+                        patient_staging_id=fpid,
+                        storage=storage_inst,
+                        staging_encryptor=encryptor,
+                        enclave_encryptor=enclave_encryptor,
+                        is_duplicate_code_fn=is_duplicate_patient_warning_code,
+                    )
+                    if card:
+                        featured_charts.append(card)
+
             ai_suggestions = []
             for s in suggestion_rows:
                 dec_payload = (
@@ -1725,7 +2541,8 @@ def ui_job_detail(
             cur.execute(
                 """
                 SELECT id, status, key_purged, key_purge_verified, key_purge_error,
-                       backup_retention_expired, blobs_deleted, rows_deleted, requested_at, confirmed_at
+                       backup_retention_expired, staging_key_scope, blobs_deleted, rows_deleted,
+                       requested_at, confirmed_at
                 FROM public.migration_destruction_records
                 WHERE job_id = %s
                 ORDER BY requested_at DESC
@@ -1737,18 +2554,34 @@ def ui_job_detail(
             destruction_record = dict(dest_row) if dest_row else None
 
             cur.execute(
+                """
+                SELECT completed_at, rows_written, rows_updated, blobs_written
+                FROM public.migration_batches
+                WHERE job_id = %s AND status = 'completed'
+                ORDER BY completed_at DESC
+                LIMIT 1
+                """,
+                (str(job_id),),
+            )
+            batch_row = cur.fetchone()
+            latest_completed_batch = dict(batch_row) if batch_row else None
+
+            cur.execute(
                 "SELECT count(*) AS cnt FROM public.migration_records WHERE job_id = %s",
                 (str(job_id),),
             )
             staged_records_remaining = int(cur.fetchone()["cnt"])
 
         # Audit every decrypted PHI view by authorized clinical staff (strictly PHI-free audit details).
-        if allow_phi and (warning_rows or suggestion_rows):
+        if allow_phi and (warning_rows or blocking_warning_rows or suggestion_rows or featured_charts):
             patient_refs = sorted(
                 {
-                    str(row["patient_staging_id"])
-                    for row in (*warning_rows, *suggestion_rows)
-                    if row.get("patient_staging_id")
+                    *[
+                        str(row["patient_staging_id"])
+                        for row in (*warning_rows, *blocking_warning_rows, *suggestion_rows)
+                        if row.get("patient_staging_id")
+                    ],
+                    *featured_ids,
                 }
             )
             write_staging_audit(
@@ -1771,19 +2604,86 @@ def ui_job_detail(
                     "patient_refs": patient_refs,
                     "decrypted_warning_count": len(warnings),
                     "decrypted_suggestion_count": len(ai_suggestions),
+                    "decrypted_record_count": sum(c["total_records"] for c in featured_charts),
                 },
             )
             conn.commit()
 
         quarantined_dicom_count = (
             count_quarantined_dicom_files(conn, job_id=job_id)
-            if job["status"] == "accepted"
+            if job["status"] in {"cut_over", "accepted"}
             else 0
         )
 
     active_samples = [p for p in all_patients if p["sample_selected"] and p["parse_status"] == "parsed" and not p["is_skipped"]]
     samples_total = len(active_samples)
     samples_reviewed = sum(1 for p in active_samples if p["sample_reviewed"])
+
+    recon = dict(job.get("reconciliation_json") or {})
+    domain_counts = recon.get("domain_counts") or {}
+    warning_counts = recon.get("warning_counts") or {}
+    failed_patients_list = [p for p in all_patients if p["parse_status"] == "failed"]
+    unresolved_count_discrepancies = (
+        list(recon.get("count_discrepancies") or [])
+        if not bool(recon.get("count_discrepancies_resolved", False))
+        else []
+    )
+
+    # Non-blocking warning breakdown by category
+    non_blocking_by_category: dict[str, int] = {}
+    for row in non_blocking_summary_rows:
+        cat_name = str(row["clinical_category"] or "general")
+        non_blocking_by_category[cat_name] = non_blocking_by_category.get(cat_name, 0) + int(row["cnt"])
+    non_blocking_total = sum(non_blocking_by_category.values())
+
+    blocking_queue_total = (
+        len(failed_patients_list)
+        + len(blocking_warnings_queue)
+        + len(unresolved_count_discrepancies)
+    )
+
+    verification_summary = {
+        "parsed_patients": int(recon.get("parsed_patients", 0)),
+        "failed_patients": int(recon.get("failed_patients", 0)),
+        "accepted_failed_patients": int(recon.get("accepted_failed_patients", 0)),
+        "medications": int(domain_counts.get("fhir_medications", 0)),
+        "allergies": int(domain_counts.get("fhir_allergies", 0)),
+        "labs_and_reports": int(domain_counts.get("fhir_diagnostic_reports", 0))
+        + int(domain_counts.get("fhir_observations", 0)),
+        "documents": int(domain_counts.get("fhir_documents", 0)),
+        "encounters": int(domain_counts.get("fhir_encounters", 0)),
+        "total_fhir_records": int(sum(int(v) for v in domain_counts.values())),
+        "total_warnings": int(sum(int(v) for v in warning_counts.values())),
+        "uncoded_allergies": int(recon.get("uncoded_allergies", 0)),
+        "missing_din_active_meds": int(recon.get("missing_din_active_meds", 0)),
+        "orphaned_attachments": len(recon.get("orphaned_attachments") or []),
+    }
+
+    three_step = _compute_three_step_state(job, destruction_record)
+    auto_accept_window_days = get_settings().auto_accept_window_days
+    auto_accept_deadline: str | None = None
+    cutover_completed_at: str | None = None
+    if latest_completed_batch and latest_completed_batch.get("completed_at"):
+        completed_dt = latest_completed_batch["completed_at"]
+        cutover_completed_at = str(completed_dt)
+        if isinstance(completed_dt, datetime):
+            auto_accept_deadline = (completed_dt + timedelta(days=auto_accept_window_days)).date().isoformat()
+    elif job["status"] == "cut_over" and isinstance(job.get("updated_at"), datetime):
+        auto_accept_deadline = (job["updated_at"] + timedelta(days=auto_accept_window_days)).date().isoformat()
+
+    spot_check_patients = [
+        {
+            "id": str(p["id"]),
+            "source_patient_key": p["source_patient_key"],
+            "parse_status": p["parse_status"],
+            "dedup_status": p["dedup_status"],
+            "risk_score": int(p.get("risk_score") or 0),
+            "risk_reasons": list(p.get("risk_reasons") or []),
+            "is_skipped": bool(p.get("is_skipped", False)),
+        }
+        for p in all_patients
+        if p["parse_status"] == "parsed" and not p.get("is_skipped", False)
+    ]
 
     patients_total = len(all_patients)
     patients_total_pages = max(1, math.ceil(patients_total / patient_page_size))
@@ -1811,6 +2711,23 @@ def ui_job_detail(
         name="job_detail.html",
         context={
             "job": job,
+            "clinic_name": clinic_name,
+            "audit_drawer_open": bool(sev_filter or cat_filter or warning_page > 1 or patient_page > 1),
+            "three_step": three_step,
+            "verification_summary": verification_summary,
+            "blocking_queue_total": blocking_queue_total,
+            "failed_patients_list": failed_patients_list,
+            "blocking_warnings_queue": blocking_warnings_queue,
+            "unresolved_count_discrepancies": unresolved_count_discrepancies,
+            "non_blocking_by_category": non_blocking_by_category,
+            "non_blocking_total": non_blocking_total,
+            "featured_charts": featured_charts,
+            "spot_check_patients": spot_check_patients,
+            "auto_accept_window_days": auto_accept_window_days,
+            "auto_accept_deadline": auto_accept_deadline,
+            "cutover_completed_at": cutover_completed_at,
+            "latest_completed_batch": latest_completed_batch,
+            "certificate_ready": three_step["destruction_confirmed"],
             "patients": patients,
             "patients_total": patients_total,
             "patient_page": effective_patient_page,

@@ -639,3 +639,130 @@ def confirm_staging_destruction(
         enclave_c.commit()
     staging_c.commit()
     return dest_rec
+
+
+def auto_finalize_accepted_job(
+    staging_c: psycopg.Connection,
+    enclave_c: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    actor_id: UUID | str | None = None,
+    actor_role: str | None = None,
+    storage: StorageBackend | None = None,
+    enclave_storage: StorageBackend | None = None,
+    secret_provider: KeyVaultSecretProvider | None = None,
+) -> dict[str, Any]:
+    """Automatic Step 3 Stage 6 finalization triggered immediately after clinician Accept Migration.
+
+    Happy path:
+      1. Verifies zero unresolved quarantined DICOM files and full enclave presence (warnings,
+         Legacy PDF Chart Archives, attachments) BEFORE deleting any staging PHI.
+      2. Deletes all staging blobs, ephemeral scratch files, and staging PHI rows.
+      3. Requests + verifies per-job staging encryption key purge and confirms destruction.
+
+    Fail-closed recovery path:
+      - If DICOM files are quarantined or enclave presence verification fails, leaves job in
+        'accepted' (pre-destruction), withholds the certificate, logs a PHI-free audit event,
+        and returns auto_wipe_status='blocked' with blocker_code so manual ops controls appear.
+      - If per-job staging key purge verification fails, keeps destruction status='deletion_requested'
+        (never falsely confirming destruction), withholds the certificate, and returns
+        auto_wipe_status='key_purge_failed' so ops retry controls appear.
+    """
+    job = get_job(staging_c, job_id)
+    if not job:
+        raise WipeBlockedError("job_not_found")
+    if job["status"] != "accepted":
+        raise WipeBlockedError(f"auto_finalize_requires_accepted_job:{job['status']}")
+
+    # Phase 1: Verified staging wipe + per-job key purge request
+    try:
+        dest_p1 = execute_staging_wipe(
+            staging_c,
+            enclave_c,
+            job_id=job_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            storage=storage,
+            enclave_storage=enclave_storage,
+            confirm_key_purged=True,
+            confirm_dicom_disposition=False,
+            secret_provider=secret_provider,
+        )
+    except WipeBlockedError as exc:
+        blocker_code = str(exc)
+        staging_c.rollback()
+        enclave_c.rollback()
+        write_staging_audit(
+            staging_c,
+            clinic_id=job["clinic_id"],
+            job_id=job_id,
+            event_type="auto_stage6_blocked",
+            action="auto_finalize_blocked",
+            resource_type="migration_job",
+            resource_id=str(job_id),
+            actor_id=actor_id,
+            actor_role=actor_role,
+            severity="warning",
+            details={
+                "auto_wipe_status": "blocked",
+                "error_code": blocker_code,
+                "destruction_confirmed": False,
+            },
+        )
+        staging_c.commit()
+        return {
+            "status": "accepted",
+            "auto_wipe_status": "blocked",
+            "blocker_code": blocker_code,
+            "destruction_status": "Not wiped",
+            "destruction_confirmed": False,
+            "key_purged": False,
+            "key_purge_verified": False,
+            "blobs_deleted": 0,
+            "rows_deleted": 0,
+            "confirmed_at": None,
+        }
+
+    # Phase 2: Verify per-job key purge completed and confirm destruction
+    try:
+        dest_final = confirm_staging_destruction(
+            staging_c,
+            enclave_c,
+            job_id=job_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            confirm_key_purged=True,
+            confirm_backup_retention_expired=True,
+            secret_provider=secret_provider,
+        )
+    except WipeBlockedError as exc:
+        blocker_code = str(exc)
+        return {
+            "status": "wiped",
+            "auto_wipe_status": "key_purge_failed",
+            "blocker_code": blocker_code,
+            "destruction_id": str(dest_p1["id"]),
+            "destruction_status": "deletion_requested",
+            "destruction_confirmed": False,
+            "key_purged": False,
+            "key_purge_verified": False,
+            "blobs_deleted": int(dest_p1.get("blobs_deleted") or 0),
+            "rows_deleted": int(dest_p1.get("rows_deleted") or 0),
+            "confirmed_at": None,
+        }
+
+    return {
+        "status": "wiped",
+        "auto_wipe_status": "destruction_confirmed",
+        "blocker_code": None,
+        "destruction_id": str(dest_final["id"]),
+        "destruction_status": dest_final["status"],
+        "destruction_confirmed": dest_final["status"] == "destruction_confirmed",
+        "key_purged": bool(dest_final.get("key_purged", False)),
+        "key_purge_verified": bool(dest_final.get("key_purge_verified", False)),
+        "backup_retention_expired": bool(dest_final.get("backup_retention_expired", False)),
+        "staging_key_scope": dest_final.get("staging_key_scope"),
+        "blobs_deleted": int(dest_final.get("blobs_deleted") or 0),
+        "rows_deleted": int(dest_final.get("rows_deleted") or 0),
+        "confirmed_at": str(dest_final["confirmed_at"]) if dest_final.get("confirmed_at") else None,
+    }

@@ -945,6 +945,8 @@ def _run_dry_run_pipeline_locked(
                             given_name=demo.get("given_name"),
                             gender=demo.get("gender"),
                             encryptor=enclave_encryptor,
+                            source_system=adapter.source_system,
+                            source_record_key=f"patient:{effective_patient_key}" if colliding_prior is None else None,
                         )
                         intra = intra_index.match(
                             hin_blind_index=hin_blind,

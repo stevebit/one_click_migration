@@ -164,8 +164,55 @@ def match_patient_in_enclave(
     given_name: str | None,
     gender: str | None,
     encryptor: FieldEncryptor,
+    source_system: str | None = None,
+    source_record_key: str | None = None,
 ) -> DedupResult:
     hin_index = encryptor.health_card_blind_index(hin)
+
+    # Tier 0: Re-import of the exact same (source_system, source_record_key) from the same EMR.
+    # Only treated as an exact_match when demographics (name, DOB, sex, HIN) do not conflict;
+    # otherwise fails closed as 'conflict' so a reused vendor ID for a different patient is never auto-merged.
+    if source_system and source_record_key:
+        with enclave_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, family_name, given_name, birth_date, gender, health_card_blind_index
+                FROM public.fhir_patients
+                WHERE source_system = %s AND source_record_key = %s
+                LIMIT 1
+                """,
+                (source_system, source_record_key),
+            )
+            src_row = cur.fetchone()
+        if src_row:
+            row_dob = str(src_row["birth_date"])[:10] if src_row.get("birth_date") else ""
+            in_dob = (birth_date or "").strip()[:10]
+            name_conflict = (
+                bool(family_name and src_row.get("family_name") and _norm(src_row["family_name"]) != _norm(family_name))
+                or bool(given_name and src_row.get("given_name") and _norm(src_row["given_name"]) != _norm(given_name))
+            )
+            dob_conflict = bool(row_dob and in_dob and row_dob != in_dob)
+            sex_conflict = (
+                bool(src_row.get("gender"))
+                and bool(gender)
+                and _norm(src_row["gender"])[:1] != _norm(gender)[:1]
+            )
+            hin_conflict = (
+                bool(hin_index)
+                and bool(src_row.get("health_card_blind_index"))
+                and src_row["health_card_blind_index"] != hin_index
+            )
+            if name_conflict or dob_conflict or sex_conflict or hin_conflict:
+                return DedupResult(
+                    status="conflict",
+                    matched_enclave_patient_id=src_row["id"],
+                    reason="source_record_key_demographic_conflict",
+                )
+            return DedupResult(
+                status="exact_match",
+                matched_enclave_patient_id=src_row["id"],
+                reason="exact_source_record_key_match",
+            )
 
     # Tier 1: Exact HIN blind index + DOB
     if hin_index and birth_date:

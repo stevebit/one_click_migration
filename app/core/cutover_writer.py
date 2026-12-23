@@ -489,6 +489,7 @@ def execute_cutover(
         blobs_written = 0
         processed_total = 0
         matched_existing_patients = 0
+        patient_uuid_remaps: dict[str, str] = {}
         conflicts: list[dict[str, Any]] = []
 
         try:
@@ -522,6 +523,11 @@ def execute_cutover(
                         # Never let Postgres silently default missing clinical dates to CURRENT_TIMESTAMP
                         for date_col in CLINICAL_DATE_COLS_NO_DEFAULT_NOW.get(table, ()):
                             row_data.setdefault(date_col, None)
+                        # Remap child FK patient_id if an existing enclave patient was reused under a prior UUID
+                        if table != "fhir_patients" and patient_uuid_remaps:
+                            staged_pid = row_data.get("patient_id")
+                            if isinstance(staged_pid, str) and staged_pid in patient_uuid_remaps:
+                                row_data["patient_id"] = patient_uuid_remaps[staged_pid]
 
                         with enclave_c.cursor() as ecur:
                             ecur.execute(
@@ -585,9 +591,18 @@ def execute_cutover(
                                 )
                                 ecur.execute(stmt, vals)
                                 inserted = ecur.fetchone()
-                                enclave_id = str(inserted["id"]) if inserted else None
                                 if inserted:
+                                    enclave_id = str(inserted["id"])
                                     rows_written += 1
+                                else:
+                                    ecur.execute(
+                                        sql.SQL(
+                                            "SELECT id FROM public.{tbl} WHERE source_system = %s AND source_record_key = %s"
+                                        ).format(tbl=sql.Identifier(table)),
+                                        (rec["source_system"], rec["source_record_key"]),
+                                    )
+                                    conflict_row = ecur.fetchone()
+                                    enclave_id = str(conflict_row["id"]) if conflict_row else None
                                 new_status = "written"
                             elif mode == "delta" and existing["source_content_hash"] != rec["source_content_hash"]:
                                 edit_reasons = _detect_clinician_edit(existing)
@@ -756,6 +771,12 @@ def execute_cutover(
                                         )
                                         blobs_written += 1
                                 enclave_id = str(existing["id"])
+                                if (
+                                    table == "fhir_patients"
+                                    and row_data.get("id")
+                                    and str(row_data["id"]) != enclave_id
+                                ):
+                                    patient_uuid_remaps[str(row_data["id"])] = enclave_id
                                 new_status = "written"
 
                         with staging_c.cursor() as scur:
@@ -828,29 +849,42 @@ def execute_cutover(
             enclave_c.commit()
             staging_c.commit()
 
-            # Post-cutover reconciliation: re-read enclave counts against non-skipped staging counts
+            # Post-cutover reconciliation: re-read enclave counts against non-skipped staging counts.
+            # Supports both newly inserted rows (migration_job_id = job_id) and idempotently matched
+            # pre-existing enclave rows from earlier imports (recorded via enclave_row_id).
             reconciled_counts: dict[str, dict[str, int]] = {}
             for table in WRITE_ORDER:
                 with staging_c.cursor() as scur:
                     scur.execute(
                         """
-                        SELECT count(*) AS cnt FROM public.migration_records
+                        SELECT count(*) AS cnt,
+                               array_remove(array_agg(DISTINCT enclave_row_id), NULL) AS row_ids
+                        FROM public.migration_records
                         WHERE job_id = %s AND target_table = %s AND cutover_status != 'skipped'
                         """,
                         (str(job_id), table),
                     )
-                    staged_cnt = scur.fetchone()["cnt"]
+                    st_row = scur.fetchone()
+                    staged_cnt = int(st_row["cnt"])
+                    recorded_enclave_ids = [str(rid) for rid in (st_row["row_ids"] or []) if rid]
                 with enclave_c.cursor() as ecur:
-                    ecur.execute(
-                        sql.SQL(
-                            "SELECT count(*) AS cnt FROM public.{tbl} WHERE migration_job_id = %s"
-                        ).format(tbl=sql.Identifier(table)),
-                        (str(job_id),),
-                    )
-                    enclave_cnt = ecur.fetchone()["cnt"]
-                effective_enclave_cnt = (
-                    enclave_cnt + matched_existing_patients if table == "fhir_patients" else enclave_cnt
-                )
+                    if recorded_enclave_ids:
+                        ecur.execute(
+                            sql.SQL(
+                                "SELECT count(*) AS cnt FROM public.{tbl} "
+                                "WHERE migration_job_id = %s OR id::text = ANY(%s)"
+                            ).format(tbl=sql.Identifier(table)),
+                            (str(job_id), recorded_enclave_ids),
+                        )
+                    else:
+                        ecur.execute(
+                            sql.SQL(
+                                "SELECT count(*) AS cnt FROM public.{tbl} WHERE migration_job_id = %s"
+                            ).format(tbl=sql.Identifier(table)),
+                            (str(job_id),),
+                        )
+                    enclave_cnt = int(ecur.fetchone()["cnt"])
+                effective_enclave_cnt = enclave_cnt
                 if mode == "initial" and effective_enclave_cnt < staged_cnt:
                     raise RuntimeError(
                         f"post_cutover_reconciliation_failed:{table}:{effective_enclave_cnt}_vs_{staged_cnt}"
@@ -923,6 +957,8 @@ def execute_cutover(
             staging_c.rollback()
             if isinstance(exc, SecurityScanError):
                 err_code = exc.reason_code
+            elif isinstance(exc, RuntimeError) and str(exc).startswith("post_cutover_reconciliation_failed:"):
+                err_code = str(exc)
             elif isinstance(exc, psycopg.errors.UniqueViolation):
                 err_code = "cutover_unique_violation"
             elif isinstance(exc, psycopg.Error):

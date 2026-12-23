@@ -445,15 +445,6 @@ def test_item3_and_4_accept_failed_ui_buttons_warning_pagination_and_sample_revi
     assert r_af.json()["parse_status"] == "accepted_failed"
     assert r_af.json()["remaining_failed_patients"] == 0
 
-    # Sign-off STILL blocked until all selected (non-skipped) samples are reviewed by a clinician!
-    r_so_blocked2 = clin_client.post(
-        f"/api/jobs/{job['id']}/cutover-signoff",
-        json={"acknowledged_scope_limits": recon["scope_gaps"]},
-        headers={"X-CSRF-Token": clin_csrf},
-    )
-    assert r_so_blocked2.status_code == 400
-    assert r_so_blocked2.json()["detail"] == "unreviewed_sample_charts"
-
     # Non-clinician attempting to view sample chart MUST receive 403 and MUST NOT set sample_reviewed=true
     up_client, _ = _login_client("up.uiops@clinic.test")
     assert up_client.get(f"/ui/jobs/{job['id']}/patients/{active_sample_pids[0]}").status_code == 403
@@ -462,7 +453,7 @@ def test_item3_and_4_accept_failed_ui_buttons_warning_pagination_and_sample_revi
             cur.execute("SELECT sample_reviewed FROM public.migration_patients WHERE id = %s", (active_sample_pids[0],))
             assert cur.fetchone()["sample_reviewed"] is False
 
-    # Clinician viewing each selected sample chart sets sample_reviewed=true
+    # Clinician viewing each chart still sets sample_reviewed=true (optional, non-blocking)
     for pid in active_sample_pids:
         r_view = clin_client.get(f"/ui/jobs/{job['id']}/patients/{pid}")
         assert r_view.status_code == 200

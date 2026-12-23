@@ -79,6 +79,7 @@ class Settings(BaseSettings):
         default=100 * 1024 * 1024, alias="MAX_SINGLE_ATTACHMENT_BYTES"
     )
     cutover_batch_size: int = Field(default=50, alias="CUTOVER_BATCH_SIZE")
+    auto_accept_window_days: int = Field(default=14, alias="AUTO_ACCEPT_WINDOW_DAYS")
 
     # Path to official OntarioMD XSDs
     schemas_dir: Path = Field(

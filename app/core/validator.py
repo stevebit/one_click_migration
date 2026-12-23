@@ -542,6 +542,63 @@ def accept_failed_patient(
     }
 
 
+def resolve_count_discrepancy(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    reason: str,
+    user: AuthenticatedUser,
+) -> dict[str, Any]:
+    """Clinician acknowledgement/resolution for a manifest count mismatch blocking Step 2."""
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValueError("resolution_reason_required")
+
+    job = get_job(conn, job_id)
+    if not job:
+        raise ValueError("job_not_found")
+    enforce_clinician_signoff_authority(user, job["clinic_id"])
+    if job["status"] not in {"awaiting_signoff", "failed"}:
+        raise ValueError(f"invalid_job_status_for_count_resolution:{job['status']}")
+
+    recon = dict(job.get("reconciliation_json") or {})
+    discrepancies = list(recon.get("count_discrepancies") or [])
+    recon["count_discrepancies_resolved"] = True
+    recon["count_discrepancies_resolved_by"] = str(user.id)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE public.migration_jobs
+            SET reconciliation_json = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (json.dumps(recon), str(job_id)),
+        )
+
+    write_staging_audit(
+        conn,
+        clinic_id=job["clinic_id"],
+        job_id=job_id,
+        event_type="count_discrepancy_resolved",
+        action="resolve_count_discrepancy",
+        resource_type="migration_job",
+        resource_id=str(job_id),
+        actor_id=user.id,
+        actor_role=user.role,
+        details={
+            "count_discrepancies_resolved": True,
+            "reason_code": "clinician_acknowledged_count_variance",
+            "counts": {"discrepancy_count": len(discrepancies)},
+        },
+    )
+    return {
+        "job_id": str(job_id),
+        "count_discrepancies_resolved": True,
+        "resolved_count": len(discrepancies),
+    }
+
+
 def record_cutover_signoff(
     conn: psycopg.Connection,
     *,
@@ -549,12 +606,15 @@ def record_cutover_signoff(
     user: AuthenticatedUser,
     acknowledged_scope_limits: list[str],
     notes: str | None = None,
+    enforce_probable_duplicates_and_counts: bool = False,
 ) -> dict[str, Any]:
     """Sign-off 1 (Cutover Authorization): moves awaiting_signoff -> approved.
 
     Strictly requires clinic_clinician role for THAT clinic (Northstar staff cannot sign),
-    zero unresolved blocking warnings, zero unaccepted failed patients, and all selected
-    (non-skipped) sample charts reviewed by a clinician.
+    zero unresolved blocking warnings, and zero unaccepted failed patients.
+    When enforce_probable_duplicates_and_counts=True (Step 2 Approve & Cut Over), also blocks
+    on unresolved probable duplicate patients and unresolved manifest count/zero-drop mismatches.
+    Optional chart previewing never blocks sign-off.
     """
     job = get_job(conn, job_id)
     if not job:
@@ -563,7 +623,7 @@ def record_cutover_signoff(
     if job["status"] != "awaiting_signoff":
         raise ValueError(f"job_not_awaiting_signoff:{job['status']}")
 
-    # Block sign-off if unresolved blocking warnings, unaccepted failed patients, or unreviewed samples remain
+    # Block sign-off if unresolved blocking warnings or unaccepted failed patients remain
     with conn.cursor() as cur:
         cur.execute(
             "SELECT count(*) AS cnt FROM public.migration_warnings WHERE job_id = %s AND severity = 'blocking' AND resolved = false",
@@ -577,36 +637,32 @@ def record_cutover_signoff(
         )
         if cur.fetchone()["cnt"] > 0:
             raise ValueError("unresolved_failed_patients")
-        cur.execute(
-            """
-            SELECT count(*) AS cnt
-            FROM public.migration_patients p
-            WHERE p.job_id = %s
-              AND p.sample_selected = true
-              AND p.sample_reviewed = false
-              AND p.parse_status = 'parsed'
-              AND NOT (
-                  EXISTS (
-                      SELECT 1 FROM public.migration_records r
-                      WHERE r.job_id = p.job_id AND r.patient_staging_id = p.id
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM public.migration_records r
-                      WHERE r.job_id = p.job_id AND r.patient_staging_id = p.id AND r.cutover_status != 'skipped'
-                  )
-              )
-            """,
-            (str(job_id),),
-        )
-        if cur.fetchone()["cnt"] > 0:
-            raise ValueError("unreviewed_sample_charts")
+        if enforce_probable_duplicates_and_counts:
+            cur.execute(
+                """
+                SELECT count(*) AS cnt
+                FROM public.migration_warnings
+                WHERE job_id = %s
+                  AND warning_code = 'patient_probable_duplicate'
+                  AND resolved = false
+                """,
+                (str(job_id),),
+            )
+            if cur.fetchone()["cnt"] > 0:
+                raise ValueError("unresolved_probable_duplicates")
+
+    recon = job.get("reconciliation_json") or {}
+    if enforce_probable_duplicates_and_counts:
+        discrepancies = recon.get("count_discrepancies") or []
+        if discrepancies and not bool(recon.get("count_discrepancies_resolved", False)):
+            raise ValueError("unresolved_count_discrepancies")
 
     ack_cleaned = [str(x).strip() for x in (acknowledged_scope_limits or []) if str(x).strip()]
     if not ack_cleaned:
         raise ValueError("scope_acknowledgements_required")
     required_gaps = [
         str(g).strip()
-        for g in ((job.get("reconciliation_json") or {}).get("scope_gaps") or [])
+        for g in (recon.get("scope_gaps") or [])
         if str(g).strip()
     ]
     if required_gaps:
@@ -616,7 +672,7 @@ def record_cutover_signoff(
             raise ValueError("missing_required_scope_acknowledgements")
 
     current_hash = compute_staged_data_hash(conn, job_id)
-    sample_ids = (job.get("reconciliation_json") or {}).get("sample_patient_ids", [])
+    sample_ids = recon.get("sample_patient_ids", [])
 
     with conn.cursor() as cur:
         cur.execute(

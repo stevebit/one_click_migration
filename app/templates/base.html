@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="csrf-token" content="{{ csrf_token or '' }}" />
-  <title>{% block title %}Northstar Medical — Clinic Migration Portal{% endblock %}</title>
+  <title>{% block title %}Northstar Medical — Clinic Migration{% endblock %}</title>
   <link rel="icon" type="image/svg+xml" href="/static/brand/NorthstarMedical_Mark_For-Light-Backgrounds.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -14,20 +14,17 @@
   <header class="site-header">
     <div class="header-inner">
       <div class="brand-group">
-        <a href="/" class="brand-link" aria-label="Northstar Medical Clinic Migration Portal">
+        <a href="/" class="brand-link" aria-label="Northstar Medical Clinic Migration">
           <img
             src="/static/brand/NorthstarMedical_Lockup-Horizontal_For-Light-Backgrounds.svg"
             alt="Northstar Medical"
             class="brand-lockup"
-            width="113"
-            height="30"
+            width="108"
+            height="28"
           />
         </a>
         <span class="brand-divider" aria-hidden="true"></span>
-        <div class="brand-portal-meta">
-          <span class="brand-portal-title">Clinic Migration Portal</span>
-          <span class="brand-portal-subtitle">Built to PHIPA requirements · Isolated Enclave Cutover</span>
-        </div>
+        <span class="brand-portal-title">Clinic Migration</span>
       </div>
       <div class="header-user">
         {% if user %}
@@ -35,9 +32,7 @@
             <span class="user-pill-name">{{ user.full_name }}</span>
             <code>{{ user.role }}</code>
           </span>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="logout()">Sign out</button>
-        {% else %}
-          <span class="signed-out-note">Not signed in</span>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="logout()">Sign out</button>
         {% endif %}
       </div>
     </div>
@@ -55,13 +50,13 @@
           src="/static/brand/NorthstarMedical_Mark_For-Light-Backgrounds.svg"
           alt=""
           class="footer-mark"
-          width="18"
-          height="18"
+          width="16"
+          height="16"
           aria-hidden="true"
         />
-        Northstar Medical · Clinic Migration Portal
+        Northstar Medical
       </span>
-      <span>Built to PHIPA requirements · Ontario Clinics · The private care experience, for a price most can afford.</span>
+      <span>Built to PHIPA requirements</span>
     </div>
   </footer>
 
@@ -93,35 +88,38 @@
       const raw = String(detail);
       const filePart = contextName ? ` (${contextName})` : '';
       const map = {
-        no_files_uploaded: 'Please upload at least one clinic export file before running the dry-run pipeline.',
-        invalid_zip_archive: `The uploaded archive${filePart} is not a valid ZIP file. Please check the file and try again.`,
-        disallowed_file_extension: `The uploaded file${filePart} has a disallowed extension. Allowed: .zip, .csv, .txt, .pdf, .xml, .json.`,
-        bulk_pdf_requires_zip_and_patient_list: 'Bulk PDF mode requires both a Bulk PDF Charts ZIP and a Patient List CSV (PatientList.csv) before running dry-run.',
-        missing_cds_zip_upload: 'Please upload a CDS 5.1/5.2 XML ZIP archive before running dry-run.',
-        unresolved_blocking_warnings: 'Resolve all blocking warnings (including any duplicate patient conflicts) before signing off.',
-        unresolved_failed_patients: 'Accept or resolve all failed patient records before signing off.',
-        unreviewed_sample_charts: 'Review all selected sample charts before submitting Sign-Off 1.',
-        scope_acknowledgements_required: 'Tick all required scope-limit acknowledgement checkboxes before authorizing cutover.',
-        missing_required_scope_acknowledgements: 'All required scope-limit acknowledgement checkboxes must be ticked before authorizing cutover.',
-        job_already_processing: 'This job is already being processed. Please wait for the current operation to complete.',
-        invalid_credentials: 'Invalid email or password. Please try again.',
-        account_locked: 'Too many failed sign-in attempts. Please wait before trying again.',
-        csrf_token_invalid: 'Your session security token expired. Please reload the page and try again.',
-        forbidden_role: 'Your account role is not permitted to perform this action.',
-        clinician_role_required: 'Only an authorized clinic clinician may perform this sign-off action.',
-        clinical_role_required_for_phi: 'Only an authorized clinic clinician may view decrypted patient health information.',
+        no_files_uploaded: 'Upload at least one export file before running dry-run.',
+        invalid_zip_archive: `Archive${filePart} is not a valid ZIP file.`,
+        disallowed_file_extension: `Disallowed file type${filePart}. Allowed: .zip, .csv, .txt, .pdf, .xml, .json.`,
+        bulk_pdf_requires_zip_and_patient_list: 'Bulk PDF mode needs both a PDF ZIP and PatientList.csv.',
+        missing_cds_zip_upload: 'Upload a CDS 5.1/5.2 XML ZIP archive first.',
+        unresolved_blocking_warnings: 'Resolve all blocking exceptions before cutover.',
+        unresolved_failed_patients: 'Accept or resolve failed patient files before cutover.',
+        unresolved_probable_duplicates: 'Resolve probable duplicate patients before cutover.',
+        unresolved_count_discrepancies: 'Acknowledge manifest count mismatches before cutover.',
+        certificate_requires_destruction_confirmed: 'Certificate unlocks once staging wipe and key purge are confirmed.',
+        staging_wiped: 'Staging PHI has been permanently wiped.',
+        scope_acknowledgements_required: 'Confirm the scope acknowledgement before cutover.',
+        missing_required_scope_acknowledgements: 'Confirm the scope acknowledgement before cutover.',
+        job_already_processing: 'This migration is already processing.',
+        invalid_credentials: 'Invalid email or password.',
+        account_locked: 'Too many failed attempts. Please wait and try again.',
+        csrf_token_invalid: 'Session token expired. Reload and try again.',
+        forbidden_role: 'Your account role cannot perform this action.',
+        clinician_role_required: 'Only a clinic clinician may complete this sign-off.',
+        clinical_role_required_for_phi: 'Only a clinic clinician may view decrypted patient charts.',
       };
       if (map[raw]) return map[raw];
       if (raw.startsWith('duplicate_already_resolved:')) {
         const prev = raw.split(':')[1] === 'skip_duplicate' ? 'Skip Duplicate' : 'Keep Separate';
-        return `A duplicate resolution (${prev}) is already locked for this patient and cannot be changed.`;
+        return `Duplicate resolution (${prev}) is already locked.`;
       }
       if (raw.startsWith('dicom_disposition_confirmation_required:')) {
         const cnt = raw.split(':')[1];
-        return `Confirm clinic PACS disposition for all ${cnt} quarantined DICOM (.dcm) file(s) before wiping staging.`;
+        return `Confirm PACS disposition for ${cnt} quarantined DICOM file(s) before wiping staging.`;
       }
-      if (raw.startsWith('zip_slip')) return `Security scan rejected${filePart}: archive contains unsafe directory traversal paths.`;
-      if (raw.startsWith('zip_bomb')) return `Security scan rejected${filePart}: archive exceeds safe compression ratio limits.`;
+      if (raw.startsWith('zip_slip')) return `Security scan rejected${filePart}: unsafe directory traversal path.`;
+      if (raw.startsWith('zip_bomb')) return `Security scan rejected${filePart}: exceeds safe compression ratio.`;
       if (raw.startsWith('malware_')) return `Security scan rejected${filePart}: malware signature detected.`;
       return raw;
     }
@@ -129,6 +127,143 @@
       await fetch('/api/auth/logout', { method: 'POST', headers: csrfHeaders() });
       window.location.href = '/';
     }
+
+    /* ---------- Guided Balloon Tooltips (Coachmarks, Popover API + safe fallback) ---------- */
+    (function initCoachmarks() {
+      function isDismissed(key) {
+        try {
+          if (window.localStorage && localStorage.getItem(key) === '1') return true;
+        } catch (_) {}
+        try {
+          if (window.sessionStorage && sessionStorage.getItem(key) === '1') return true;
+        } catch (_) {}
+        return false;
+      }
+      function markDismissed(key) {
+        try {
+          if (window.localStorage) localStorage.setItem(key, '1');
+        } catch (_) {}
+        try {
+          if (window.sessionStorage) sessionStorage.setItem(key, '1');
+        } catch (_) {}
+      }
+
+      const balloons = Array.from(document.querySelectorAll('[data-coachmark-target]'));
+      if (!balloons.length) return;
+
+      balloons.forEach((balloon) => {
+        const key = balloon.dataset.coachmarkKey || '';
+        const targetSel = balloon.dataset.coachmarkTarget || '';
+        const preferred = balloon.dataset.coachmarkPlacement || 'top';
+        const target = targetSel ? document.querySelector(targetSel) : null;
+        if (!target || (key && isDismissed(key))) {
+          balloon.hidden = true;
+          return;
+        }
+
+        const hasPopover = typeof balloon.showPopover === 'function';
+        let active = true;
+        let rafId = null;
+
+        function hideBalloon(persist) {
+          if (!active) return;
+          active = false;
+          if (persist && key) markDismissed(key);
+          balloon.classList.remove('is-visible');
+          if (hasPopover) {
+            try {
+              if (balloon.matches(':popover-open')) balloon.hidePopover();
+            } catch (_) {}
+          }
+          balloon.hidden = true;
+          window.removeEventListener('scroll', schedulePosition, true);
+          window.removeEventListener('resize', schedulePosition);
+          document.removeEventListener('keydown', onKeyDown);
+        }
+
+        function onKeyDown(e) {
+          if (e.key === 'Escape') hideBalloon(true);
+        }
+
+        function positionBalloon() {
+          if (!active) return;
+          if (!target.isConnected || target.hidden) {
+            balloon.style.visibility = 'hidden';
+            return;
+          }
+          const tr = target.getBoundingClientRect();
+          if (tr.width === 0 || tr.height === 0 || tr.bottom < 0 || tr.top > window.innerHeight) {
+            balloon.style.visibility = 'hidden';
+            return;
+          }
+          balloon.style.visibility = 'visible';
+
+          const vw = document.documentElement.clientWidth || window.innerWidth;
+          const vh = window.innerHeight;
+          const margin = 16;
+          const gap = 12;
+          const br = balloon.getBoundingClientRect();
+          const bw = Math.min(br.width || 280, vw - margin * 2);
+          const bh = br.height || 48;
+
+          let placement = preferred;
+          if (placement === 'top' && tr.top - bh - gap < 64) {
+            placement = 'bottom';
+          } else if (placement === 'bottom' && tr.bottom + bh + gap > vh - 12) {
+            placement = 'top';
+          }
+          balloon.dataset.placement = placement;
+
+          const top = placement === 'top'
+            ? Math.max(66, tr.top - bh - gap)
+            : Math.min(vh - bh - 12, tr.bottom + gap);
+
+          const targetCenterX = tr.left + tr.width / 2;
+          const idealLeft = targetCenterX - bw / 2;
+          const left = Math.max(margin, Math.min(idealLeft, vw - bw - margin));
+          const arrowX = Math.max(20, Math.min(bw - 20, targetCenterX - left));
+
+          balloon.style.top = `${Math.round(top)}px`;
+          balloon.style.left = `${Math.round(left)}px`;
+          balloon.style.setProperty('--coachmark-arrow-x', `${Math.round(arrowX)}px`);
+        }
+
+        function schedulePosition() {
+          if (!active || rafId !== null) return;
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            positionBalloon();
+          });
+        }
+
+        const closeBtn = balloon.querySelector('[data-coachmark-dismiss]');
+        if (closeBtn) {
+          closeBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            hideBalloon(true);
+          });
+        }
+
+        target.addEventListener('click', () => hideBalloon(true), { once: true });
+
+        balloon.hidden = false;
+        if (hasPopover) {
+          try {
+            balloon.showPopover();
+          } catch (_) {}
+        }
+        positionBalloon();
+        window.requestAnimationFrame(() => {
+          if (!active) return;
+          positionBalloon();
+          balloon.classList.add('is-visible');
+        });
+
+        window.addEventListener('scroll', schedulePosition, true);
+        window.addEventListener('resize', schedulePosition);
+        document.addEventListener('keydown', onKeyDown);
+      });
+    })();
   </script>
 </body>
 </html>
