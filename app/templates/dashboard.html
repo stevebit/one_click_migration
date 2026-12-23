@@ -108,6 +108,7 @@
 </div>
 
 <script>
+const NEXT_URL = {{ (next_url or '')|tojson }};
 async function handleLogin(e) {
   e.preventDefault();
   const res = await fetch('/api/auth/login', {
@@ -119,9 +120,14 @@ async function handleLogin(e) {
     })
   });
   if (res.ok) {
-    window.location.reload();
+    if (NEXT_URL && NEXT_URL.startsWith('/') && !NEXT_URL.startsWith('//')) {
+      window.location.href = NEXT_URL;
+    } else {
+      window.location.reload();
+    }
   } else {
-    showToast('Invalid credentials', false);
+    const data = await res.json().catch(() => ({}));
+    showToast(formatErrorMessage(data.detail || 'invalid_credentials'), false);
   }
 }
 

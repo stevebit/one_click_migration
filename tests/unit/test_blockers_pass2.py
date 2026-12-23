@@ -187,11 +187,14 @@ def _review_all_samples_and_signoff(job_id: str, user: AuthenticatedUser) -> Non
             sample_ids = [str(r["id"]) for r in cur.fetchall()]
         for pid in sample_ids:
             mark_sample_chart_reviewed(sconn, job_id=job_id, patient_staging_id=pid, user=user)
+        scope_gaps = (get_job(sconn, job_id)["reconciliation_json"] or {}).get("scope_gaps") or [
+            "Scope acknowledged for synthetic test."
+        ]
         record_cutover_signoff(
             sconn,
             job_id=job_id,
             user=user,
-            acknowledged_scope_limits=["Scope acknowledged for synthetic test."],
+            acknowledged_scope_limits=scope_gaps,
             notes="Pass 2 synthetic sign-off",
         )
         sconn.commit()
@@ -305,11 +308,14 @@ def test_fix4_plain_resolve_rejects_duplicate_patient_warnings_and_requires_skip
 
     # 5. Sign-off and cutover now succeed and write ONLY 1 patient (no duplicate patient row in enclave)
     with staging_conn() as sconn, enclave_conn() as econn:
+        scope_gaps = (get_job(sconn, job_id)["reconciliation_json"] or {}).get("scope_gaps") or [
+            "Scope acknowledged."
+        ]
         record_cutover_signoff(
             sconn,
             job_id=job_id,
             user=clinician,
-            acknowledged_scope_limits=["Scope acknowledged."],
+            acknowledged_scope_limits=scope_gaps,
         )
         sconn.commit()
         execute_cutover(

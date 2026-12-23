@@ -69,11 +69,55 @@
     function csrfHeaders(extra = {}) {
       return Object.assign({ 'X-CSRF-Token': getCsrfToken() }, extra);
     }
-    function showToast(msg, ok = true) {
+    let _toastTimer = null;
+    function showToast(msg, ok = true, durationMs = 7000) {
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.className = ok ? 'toast-ok' : 'toast-err';
       el.style.display = 'block';
+      if (_toastTimer) clearTimeout(_toastTimer);
+      if (durationMs > 0) {
+        _toastTimer = setTimeout(() => {
+          el.style.display = 'none';
+        }, durationMs);
+      }
+    }
+    function formatErrorMessage(detail, contextName = '') {
+      if (!detail) return 'An unexpected error occurred.';
+      const raw = String(detail);
+      const filePart = contextName ? ` (${contextName})` : '';
+      const map = {
+        no_files_uploaded: 'Please upload at least one clinic export file before running the dry-run pipeline.',
+        invalid_zip_archive: `The uploaded archive${filePart} is not a valid ZIP file. Please check the file and try again.`,
+        disallowed_file_extension: `The uploaded file${filePart} has a disallowed extension. Allowed: .zip, .csv, .txt, .pdf, .xml, .json.`,
+        bulk_pdf_requires_zip_and_patient_list: 'Bulk PDF mode requires both a Bulk PDF Charts ZIP and a Patient List CSV (PatientList.csv) before running dry-run.',
+        missing_cds_zip_upload: 'Please upload a CDS 5.1/5.2 XML ZIP archive before running dry-run.',
+        unresolved_blocking_warnings: 'Resolve all blocking warnings (including any duplicate patient conflicts) before signing off.',
+        unresolved_failed_patients: 'Accept or resolve all failed patient records before signing off.',
+        unreviewed_sample_charts: 'Review all selected sample charts before submitting Sign-Off 1.',
+        scope_acknowledgements_required: 'Tick all required scope-limit acknowledgement checkboxes before authorizing cutover.',
+        missing_required_scope_acknowledgements: 'All required scope-limit acknowledgement checkboxes must be ticked before authorizing cutover.',
+        job_already_processing: 'This job is already being processed. Please wait for the current operation to complete.',
+        invalid_credentials: 'Invalid email or password. Please try again.',
+        account_locked: 'Too many failed sign-in attempts. Please wait before trying again.',
+        csrf_token_invalid: 'Your session security token expired. Please reload the page and try again.',
+        forbidden_role: 'Your account role is not permitted to perform this action.',
+        clinician_role_required: 'Only an authorized clinic clinician may perform this sign-off action.',
+        clinical_role_required_for_phi: 'Only an authorized clinic clinician may view decrypted patient health information.',
+      };
+      if (map[raw]) return map[raw];
+      if (raw.startsWith('duplicate_already_resolved:')) {
+        const prev = raw.split(':')[1] === 'skip_duplicate' ? 'Skip Duplicate' : 'Keep Separate';
+        return `A duplicate resolution (${prev}) is already locked for this patient and cannot be changed.`;
+      }
+      if (raw.startsWith('dicom_disposition_confirmation_required:')) {
+        const cnt = raw.split(':')[1];
+        return `Confirm clinic PACS disposition for all ${cnt} quarantined DICOM (.dcm) file(s) before wiping staging.`;
+      }
+      if (raw.startsWith('zip_slip')) return `Security scan rejected${filePart}: archive contains unsafe directory traversal paths.`;
+      if (raw.startsWith('zip_bomb')) return `Security scan rejected${filePart}: archive exceeds safe compression ratio limits.`;
+      if (raw.startsWith('malware_')) return `Security scan rejected${filePart}: malware signature detected.`;
+      return raw;
     }
     async function logout() {
       await fetch('/api/auth/logout', { method: 'POST', headers: csrfHeaders() });

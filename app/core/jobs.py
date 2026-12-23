@@ -158,6 +158,8 @@ def transition_job(
                 "reconciliation_json",
                 "mapper_version",
                 "enable_ai_suggestions",
+                "cutover_requested",
+                "cutover_requested_at",
             }
             for col, val in extra_updates.items():
                 if col not in allowed_cols:
@@ -232,5 +234,53 @@ def queue_dry_run(
         actor_id=actor_id,
         actor_role=actor_role,
         details={"enable_ai_suggestions": bool(enable_ai_suggestions)},
+    )
+    return updated
+
+
+def request_cutover(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    actor_id: UUID | str | None = None,
+    actor_role: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly authorize the background worker to execute cutover for an approved job."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM public.migration_jobs WHERE id = %s FOR UPDATE",
+            (str(job_id),),
+        )
+        job = cur.fetchone()
+        if not job:
+            raise ValueError("job_not_found")
+        if job["status"] != "approved":
+            raise IllegalStateTransitionError(
+                f"invalid_job_status_for_cutover:{job['status']}"
+            )
+        cur.execute(
+            """
+            UPDATE public.migration_jobs
+            SET cutover_requested = true,
+                cutover_requested_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            RETURNING *
+            """,
+            (str(job_id),),
+        )
+        updated = dict(cur.fetchone())
+
+    write_staging_audit(
+        conn,
+        clinic_id=updated["clinic_id"],
+        job_id=updated["id"],
+        event_type="cutover_requested",
+        action="request_cutover",
+        resource_type="migration_job",
+        resource_id=str(updated["id"]),
+        actor_id=actor_id,
+        actor_role=actor_role,
+        details={"status": updated["status"]},
     )
     return updated

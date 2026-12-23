@@ -184,11 +184,23 @@ class FieldEncryptor:
             raise SecretProviderError(f"staging_job_key_purged:{job_id_str}")
 
         if not allow_legacy_fallback or not job_id_str:
-            enc_key, blind_key = provider.get_staging_encryption_keys(
-                clinic_slug=clinic_slug,
-                job_id=job_id_str,
-                create_if_missing=not read_only,
-            )
+            try:
+                enc_key, blind_key = provider.get_staging_encryption_keys(
+                    clinic_slug=clinic_slug,
+                    job_id=job_id_str,
+                    create_if_missing=not read_only,
+                )
+            except SecretProviderError as exc:
+                derive_ro = getattr(provider, "derive_staging_encryption_keys_readonly", None)
+                if (
+                    read_only
+                    and job_id_str
+                    and str(exc).startswith("staging_job_key_not_found:")
+                    and callable(derive_ro)
+                ):
+                    enc_key, blind_key = derive_ro(clinic_slug=clinic_slug, job_id=job_id_str)
+                else:
+                    raise
             return cls(
                 key_material=enc_key,
                 blind_key_material=blind_key,
@@ -221,6 +233,19 @@ class FieldEncryptor:
             if not str(exc).startswith("staging_job_key_not_found:"):
                 raise
             legacy_reader = _build_legacy_reader()
+            derive_ro = getattr(provider, "derive_staging_encryption_keys_readonly", None)
+            if read_only and callable(derive_ro):
+                # LocalEnvSecretProvider derives per-job keys deterministically across processes
+                # (e.g. worker -> web). Try the per-job key first, with legacy clinic key fallback.
+                enc_key, blind_key = derive_ro(clinic_slug=clinic_slug, job_id=job_id_str)
+                return cls(
+                    key_material=enc_key,
+                    blind_key_material=blind_key,
+                    key_scope="staging",
+                    job_id=job_id_str,
+                    read_only=True,
+                    legacy_fallback=legacy_reader,
+                )
             if legacy_reader is None:
                 raise
             if read_only:

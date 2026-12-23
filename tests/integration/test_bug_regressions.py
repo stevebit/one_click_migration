@@ -132,7 +132,7 @@ def test_bug_1_intra_job_duplicates_block_signoff_preflight_and_resolve_cleanly(
         with sconn.cursor() as cur:
             cur.execute("UPDATE public.migration_warnings SET resolved = true WHERE job_id = %s", (str(job["id"]),))
             cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (str(job["id"]),))
-        record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=[])
+        record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=recon["scope_gaps"])
         sconn.commit()
 
         with pytest.raises(PreflightError, match="duplicate_patient_email_in_staging"):
@@ -170,7 +170,7 @@ def test_bug_1_intra_job_duplicates_block_signoff_preflight_and_resolve_cleanly(
         assert r_5002["email_cleared"] is True
         sconn.commit()
 
-        record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=[])
+        record_cutover_signoff(sconn, job_id=job["id"], user=clinician, acknowledged_scope_limits=recon["scope_gaps"])
         sconn.commit()
         cres = execute_cutover(sconn, econn, job_id=job["id"], actor_id=clinician.id, actor_role=clinician.role)
 

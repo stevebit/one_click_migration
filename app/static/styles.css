@@ -41,7 +41,7 @@
   --ns-dawn: #F6D98A;
   --ns-sunshine: #F4B41A;
   --ns-sunshine-hover: #E5A40D;
-  --ns-sunshine-deep: #B58300;
+  --ns-sunshine-deep: #7D5800;
   --ns-ink: #070B1E;
   --ns-ink-muted: rgba(7, 11, 30, 0.68);
   --ns-ink-subtle: rgba(7, 11, 30, 0.52);
@@ -740,6 +740,151 @@ pre {
   margin-bottom: 0;
   padding-bottom: 0;
   border-bottom: none;
+}
+
+/* Structured Key-Value Grid (FHIR cards & AI suggestions) */
+.kv-grid {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) minmax(0, 1fr);
+  gap: 6px 12px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--ns-paper);
+  border: 1px solid var(--ns-mist);
+  border-radius: var(--ns-radius-sm);
+  font-size: 12.5px;
+}
+
+.kv-key {
+  font-weight: 700;
+  color: var(--ns-ink-muted);
+  word-break: break-word;
+}
+
+.kv-val {
+  color: var(--ns-ink);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ai-fields-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+}
+
+.ai-fields-list li strong {
+  color: var(--ns-ink-muted);
+  font-weight: 600;
+}
+
+/* Upload Kit Checklist */
+.kit-checklist {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 12px 0 16px;
+}
+
+.kit-item {
+  background: var(--ns-paper);
+  border: 1px solid var(--ns-mist);
+  border-radius: var(--ns-radius-md);
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.kit-item.is-uploaded {
+  background: var(--ns-ok-bg);
+  border-color: var(--ns-ok-border);
+}
+
+.kit-item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+/* Status Banners */
+.status-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: var(--ns-radius-md);
+  margin-top: 14px;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.status-banner-ok {
+  background: var(--ns-ok-bg);
+  border: 1px solid var(--ns-ok-border);
+  color: var(--ns-ok-text);
+}
+
+.status-banner-warn {
+  background: var(--ns-warn-bg);
+  border: 1px solid var(--ns-warn-border);
+  color: var(--ns-warn-text);
+}
+
+.status-banner-err {
+  background: var(--ns-block-bg);
+  border: 1px solid var(--ns-block-border);
+  color: var(--ns-block-text);
+}
+
+/* DICOM & Wipe Gate Container */
+.wipe-gate-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: var(--ns-block-bg);
+  border: 1px solid var(--ns-block-border);
+  border-radius: var(--ns-radius-md);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.wipe-gate-box .check-label {
+  flex: 1 1 320px;
+  align-items: flex-start;
+  line-height: 1.4;
+}
+
+/* Inline Spinner */
+.spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: ns-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes ns-spin {
+  to { transform: rotate(360deg); }
+}
+
+.inline-validation-error {
+  margin: 10px 0 12px;
+  padding: 10px 14px;
+  border-radius: var(--ns-radius-sm);
+  background: var(--ns-block-bg);
+  border: 1px solid var(--ns-block-border);
+  color: var(--ns-block-text);
+  font-size: 13px;
 }
 
 /* Responsive */

@@ -133,11 +133,14 @@ def _review_and_approve_on_conn(sconn: Any, job_id: str, clinician: Authenticate
         )
         for row in cur.fetchall():
             mark_sample_chart_reviewed(sconn, job_id=job_id, patient_staging_id=row["id"], user=clinician)
+    scope_gaps = (get_job(sconn, job_id)["reconciliation_json"] or {}).get("scope_gaps") or [
+        "Synthetic QA test acknowledgement"
+    ]
     record_cutover_signoff(
         sconn,
         job_id=job_id,
         user=clinician,
-        acknowledged_scope_limits=["Synthetic QA test acknowledgement"],
+        acknowledged_scope_limits=scope_gaps,
         notes="QA regression signoff",
     )
     sconn.commit()

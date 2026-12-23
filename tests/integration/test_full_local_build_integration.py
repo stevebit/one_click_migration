@@ -922,7 +922,7 @@ def test_item13_alembic_ready_probe_and_worker_sigterm(clean_databases, monkeypa
         timeout=30,
     )
     assert cur_res.returncode == 0, cur_res.stderr
-    assert "0004_per_job_staging_key_purge_verification" in cur_res.stdout
+    assert "0006_duplicate_resolution_lock" in cur_res.stdout
     assert "(head)" in cur_res.stdout
 
     # 2. /ready returns 200 when healthy (including real ClamAV on localhost:3310)

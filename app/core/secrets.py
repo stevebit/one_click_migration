@@ -300,6 +300,50 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
                 if not create_if_missing:
                     raise SecretProviderError(f"staging_job_key_not_found:{cache_id[0]}:{cache_id[1]}")
 
+        return self._derive_local_staging_keys(
+            clinic_slug=clinic_slug,
+            job_id_str=job_id_str,
+            cache_if_job=True,
+        )
+
+    def derive_staging_encryption_keys_readonly(
+        self,
+        clinic_slug: str | None = None,
+        *,
+        job_id: UUID | str,
+    ) -> tuple[str, str]:
+        """Deterministically derive a non-purged local per-job key without mutating in-memory state.
+
+        Needed when a separate local process (e.g. web reading rows written by worker, or after
+        process restart) opens a job in read_only=True mode. Still fails closed if the job was
+        purged in this process.
+        """
+        settings = get_settings()
+        if settings.app_env != "local":
+            raise SecretProviderError("LocalEnvSecretProvider is forbidden outside APP_ENV=local.")
+        job_id_str = str(job_id).strip()
+        if not job_id_str:
+            raise SecretProviderError("job_id_required_for_staging_key")
+        cache_id = self._job_cache_id(clinic_slug, job_id_str)
+        with self._lock:
+            if cache_id in self._purged_job_keys:
+                raise SecretProviderError(f"staging_job_key_purged:{cache_id[0]}:{cache_id[1]}")
+            cached = self._active_job_keys.get(cache_id)
+            if cached is not None:
+                return cached
+        return self._derive_local_staging_keys(
+            clinic_slug=clinic_slug,
+            job_id_str=job_id_str,
+            cache_if_job=False,
+        )
+
+    def _derive_local_staging_keys(
+        self,
+        *,
+        clinic_slug: str | None,
+        job_id_str: str | None,
+        cache_if_job: bool,
+    ) -> tuple[str, str]:
         enclave_enc, enclave_blind = self.get_clinic_encryption_keys(clinic_slug=clinic_slug)
         try:
             staging_enc = self.get_secret("staging-field-encryption-key", clinic_slug=clinic_slug)
@@ -341,11 +385,12 @@ class LocalEnvSecretProvider(KeyVaultSecretProvider):
                 raise SecretProviderError("staging_and_enclave_encryption_keys_must_be_distinct")
             if job_blind.strip() == enclave_blind.strip():
                 raise SecretProviderError("staging_and_enclave_blind_keys_must_be_distinct")
-            cache_id = self._job_cache_id(clinic_slug, job_id_str)
-            with self._lock:
-                if cache_id in self._purged_job_keys:
-                    raise SecretProviderError(f"staging_job_key_purged:{cache_id[0]}:{cache_id[1]}")
-                self._active_job_keys[cache_id] = (job_enc, job_blind)
+            if cache_if_job:
+                cache_id = self._job_cache_id(clinic_slug, job_id_str)
+                with self._lock:
+                    if cache_id in self._purged_job_keys:
+                        raise SecretProviderError(f"staging_job_key_purged:{cache_id[0]}:{cache_id[1]}")
+                    self._active_job_keys[cache_id] = (job_enc, job_blind)
             return job_enc, job_blind
 
         return staging_enc, staging_blind

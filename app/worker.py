@@ -55,9 +55,11 @@ def _claim_next_job(sconn: psycopg.Connection) -> tuple[str, str, str, bool] | N
     """Find and claim one explicitly queued job using a session advisory lock + short row verification.
 
     IMPORTANT: Never claims status='uploaded' so multi-file uploads cannot be raced mid-upload.
+    Never claims status='approved' unless cutover_requested=true so Sign-Off 1 alone never
+    auto-triggers cutover without an explicit user click on "One-Click Cutover to Enclave".
     Only claims:
       - status = 'queued_dry_run' (with at least one uploaded file)
-      - status = 'approved' (authorized for cutover)
+      - status = 'approved' AND cutover_requested = true (explicitly requested cutover)
 
     Caller MUST call release_job_lock(sconn, job_id) when finished.
     """
@@ -67,7 +69,7 @@ def _claim_next_job(sconn: psycopg.Connection) -> tuple[str, str, str, bool] | N
             SELECT j.id, j.clinic_id, j.status, j.enable_ai_suggestions
             FROM public.migration_jobs j
             WHERE (j.status = 'queued_dry_run' AND EXISTS (SELECT 1 FROM public.migration_files f WHERE f.job_id = j.id))
-               OR j.status = 'approved'
+               OR (j.status = 'approved' AND j.cutover_requested = true)
             ORDER BY j.updated_at ASC
             LIMIT 10
             """
@@ -82,7 +84,7 @@ def _claim_next_job(sconn: psycopg.Connection) -> tuple[str, str, str, bool] | N
             with sconn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT j.id, j.clinic_id, j.status, j.enable_ai_suggestions,
+                    SELECT j.id, j.clinic_id, j.status, j.enable_ai_suggestions, j.cutover_requested,
                            EXISTS (SELECT 1 FROM public.migration_files f WHERE f.job_id = j.id) AS has_files
                     FROM public.migration_jobs j
                     WHERE j.id = %s
@@ -96,7 +98,9 @@ def _claim_next_job(sconn: psycopg.Connection) -> tuple[str, str, str, bool] | N
                 release_job_lock(sconn, job_id)
                 continue
             status = row["status"]
-            if (status == "queued_dry_run" and row["has_files"]) or status == "approved":
+            if (status == "queued_dry_run" and row["has_files"]) or (
+                status == "approved" and bool(row.get("cutover_requested", False))
+            ):
                 sconn.commit()
                 return job_id, str(row["clinic_id"]), status, bool(row.get("enable_ai_suggestions", False))
             sconn.rollback()

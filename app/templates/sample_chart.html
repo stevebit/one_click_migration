@@ -5,10 +5,19 @@
   <a href="/ui/jobs/{{ job.id }}" class="back-link">&larr; Back to Job</a>
   <span class="eyebrow">Side-by-Side Clinical Validation</span>
   <h2 style="margin-bottom: 8px;">Side-by-Side Clinician Validation: <code>{{ patient.source_patient_key }}</code></h2>
-  <p style="margin: 0; font-size: 14px;">
-    Risk Reasons: <code>{{ patient.risk_reasons }}</code> ·
-    Dedup: <strong>{{ patient.dedup_status }}</strong> ·
-    Archive: <strong>{{ patient.archive_source }}</strong>
+  <p style="margin: 0; font-size: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+    <span>Dedup: <strong>{{ patient.dedup_status }}</strong></span>
+    <span>·</span>
+    <span>Archive: <strong>{{ patient.archive_source or "—" }}</strong></span>
+    <span>·</span>
+    <span>Risk Reasons:</span>
+    {% if patient.risk_reasons %}
+      {% for rr in patient.risk_reasons %}
+        <span class="badge badge-warn">{{ rr|replace('_', ' ') }}</span>
+      {% endfor %}
+    {% else %}
+      <span class="badge">None</span>
+    {% endif %}
   </p>
 </div>
 
@@ -23,8 +32,16 @@
     <h3>Mapped Northstar FHIR R4 Records ({{ records|length }})</h3>
     {% for r in records %}
       <div class="record-item">
-        <strong>{{ r.table }}</strong> <code style="font-size: 12px;">{{ r.key }}</code>
-        <pre style="max-height: 180px;">{{ r.row }}</pre>
+        <div>
+          <strong>{{ r.table }}</strong>
+          <code style="font-size: 12px; word-break: break-all;">{{ r.key }}</code>
+        </div>
+        <div class="kv-grid">
+          {% for k, v in r.fields %}
+            <div class="kv-key">{{ k }}</div>
+            <div class="kv-val">{{ v }}</div>
+          {% endfor %}
+        </div>
       </div>
     {% endfor %}
   </div>
@@ -45,7 +62,7 @@
           <td><code>{{ w.code }}</code></td>
           <td><span class="badge {% if w.severity == 'blocking' %}badge-block{% else %}badge-warn{% endif %}">{{ w.severity }}</span></td>
           <td><code>{{ w.source_path }}</code></td>
-          <td>{{ w.raw_text }}</td>
+          <td style="word-break: break-word;">{{ w.raw_text }}</td>
           <td>{% if w.resolved %}<span class="badge badge-ok">Resolved</span>{% else %}<span class="badge">Open</span>{% endif %}</td>
         </tr>
         {% endfor %}

@@ -122,7 +122,9 @@ def test_session_cookie_flags_csrf_403_and_server_side_logout_revocation(clean_d
     replay_client = TestClient(app)
     replay_client.cookies.set("migration_session", saved_cookie)
     assert replay_client.get("/api/jobs").status_code == 401
-    assert replay_client.get(f"/ui/jobs/{job_id}").status_code == 401
+    r_replay_ui = replay_client.get(f"/ui/jobs/{job_id}", follow_redirects=False)
+    assert r_replay_ui.status_code == 303
+    assert r_replay_ui.headers["location"].startswith("/ui/login")
     assert (
         replay_client.post(
             "/api/jobs",

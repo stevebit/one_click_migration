@@ -9,20 +9,22 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from uuid import UUID
 
+from cryptography.exceptions import InvalidTag
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
 from app.adapters import ADAPTERS
 from app.config import get_settings
 from app.core.archive import generate_completion_certificate_pdf
-from app.core.audit import write_staging_audit
+from app.core.audit import log_safe_event, write_staging_audit
 from app.core.auth import (
     CSRF_COOKIE_NAME,
     SESSION_COOKIE_NAME,
@@ -50,6 +52,7 @@ from app.core.jobs import (
     create_job,
     get_job,
     queue_dry_run,
+    request_cutover,
     transition_job,
 )
 from app.core.pipeline import run_dry_run_pipeline
@@ -65,6 +68,7 @@ from app.core.upload import (
     MIN_SAS_TTL_MINUTES,
     STREAM_CHUNK_SIZE,
     UPLOADABLE_JOB_STATUSES,
+    DuplicateUploadError,
     PayloadTooLargeError,
     SecurityScanError,
     UploadSessionScopeError,
@@ -78,8 +82,10 @@ from app.core.upload import (
     save_upload_chunk_from_path,
     store_original_file_from_path,
     validate_file_role,
+    validate_upload_before_store,
 )
 from app.core.validator import (
+    DuplicateAlreadyResolvedError,
     accept_failed_patient,
     is_duplicate_patient_warning_code,
     mark_sample_chart_reviewed,
@@ -103,6 +109,221 @@ app.mount(
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 REDACTED_PHI_PLACEHOLDER = "[Redacted — clinical role required]"
+UNREADABLE_WARNING_PLACEHOLDER = "[Unreadable encrypted warning — decryption failed]"
+
+
+def _safe_decrypt_warning_text(
+    encryptor: FieldEncryptor | None,
+    ciphertext: str | None,
+    *,
+    job_id: UUID | str,
+    warning_id: Any,
+) -> str:
+    if encryptor is None or ciphertext is None:
+        return ""
+    try:
+        return encryptor.decrypt_str(ciphertext) or ""
+    except (InvalidTag, ValueError, Exception) as exc:
+        log_safe_event(
+            "warning_decryption_failed",
+            job_id=str(job_id),
+            warning_id=str(warning_id),
+            error_type=type(exc).__name__,
+        )
+        return UNREADABLE_WARNING_PLACEHOLDER
+
+
+def _safe_decrypt_suggestion_json(
+    encryptor: FieldEncryptor | None,
+    ciphertext: str | None,
+    *,
+    job_id: UUID | str,
+    suggestion_id: Any,
+) -> Any:
+    if encryptor is None or ciphertext is None:
+        return {}
+    try:
+        return encryptor.decrypt_json(ciphertext)
+    except (InvalidTag, ValueError, Exception) as exc:
+        log_safe_event(
+            "ai_suggestion_decryption_failed",
+            job_id=str(job_id),
+            suggestion_id=str(suggestion_id),
+            error_type=type(exc).__name__,
+        )
+        return {"error": "Unreadable encrypted suggestion"}
+
+
+def _humanize_key(key: str) -> str:
+    return key.replace("_", " ").strip().title()
+
+
+def _format_value(val: Any) -> str:
+    if val is None or val == "":
+        return "—"
+    if isinstance(val, bool):
+        return "Yes" if val else "No"
+    if isinstance(val, list):
+        if not val:
+            return "—"
+        return ", ".join(_format_value(v) for v in val)
+    if isinstance(val, dict):
+        parts = [f"{_humanize_key(str(k))}: {_format_value(v)}" for k, v in val.items() if v not in (None, "", [], {})]
+        return "; ".join(parts) if parts else "—"
+    return str(val)
+
+
+def _format_ai_suggestion_fields(payload: Any) -> list[tuple[str, str]]:
+    if isinstance(payload, str):
+        return [("Details", payload)]
+    if not isinstance(payload, dict):
+        return [("Details", _format_value(payload))]
+    skip_keys = {"suggestion_type", "source_page", "confidence"}
+    fields: list[tuple[str, str]] = []
+    for k, v in payload.items():
+        if k in skip_keys or v in (None, "", [], {}):
+            continue
+        fields.append((_humanize_key(str(k)), _format_value(v)))
+    if not fields:
+        for k, v in payload.items():
+            if v not in (None, "", [], {}):
+                fields.append((_humanize_key(str(k)), _format_value(v)))
+    return fields or [("Details", "—")]
+
+
+def _format_confidence_display(confidence: Any) -> str:
+    try:
+        val = float(confidence) if confidence is not None else 0.0
+    except (TypeError, ValueError):
+        return "Not scored"
+    if val <= 0.0:
+        return "Not scored"
+    return f"{int(round(val * 100))}% ({val:.2f})"
+
+
+def _format_fhir_row_fields(row: Any) -> list[tuple[str, str]]:
+    if not isinstance(row, dict):
+        return [("Value", _format_value(row))]
+    fields: list[tuple[str, str]] = []
+    for k, v in row.items():
+        if v in (None, "", [], {}):
+            continue
+        fields.append((_humanize_key(str(k)), _format_value(v)))
+    return fields
+
+
+def _get_upload_kit(
+    adapter_name: str, mode: str, files: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], str]:
+    """Return adapter/mode-aware checklist items and the next missing upload role."""
+    if mode == "bulk_pdf" or adapter_name == "bulk_pdf":
+        specs = [
+            ("bulk_pdf_zip", "Bulk PDF Charts ZIP", True, "ZIP archive containing patient chart PDFs (.zip)", ".zip"),
+            ("patient_list_csv", "Patient List CSV (PatientList.csv)", True, "CSV mapping patient IDs to demographics (.csv / .txt)", ".csv,.txt"),
+        ]
+    elif adapter_name == "ps_suite":
+        is_initial = mode != "delta"
+        specs = [
+            ("cds_zip", "CDS 5.1/5.2 XML ZIP", True, "TELUS PS Suite CDS XML export archive (.zip)", ".zip"),
+            ("patient_list_csv", "Patient List (PatientList.txt)", is_initial, "PS Suite PatientList.txt or .csv", ".txt,.csv"),
+            ("appointments_csv", "Appointments (Appointments.csv)", is_initial, "PS Suite Appointments.csv", ".csv,.txt"),
+            ("address_book_csv", "Address Book (AddressBook.csv)", is_initial, "PS Suite AddressBook.csv", ".csv,.txt"),
+        ]
+    else:
+        specs = [
+            ("cds_zip", "CDS 5.1/5.2 XML ZIP", True, "OntarioMD CDS 5.1/5.2 XML export archive (.zip)", ".zip"),
+            ("patient_list_csv", "Patient List CSV / .txt", False, "Optional reconciliation patient list (.csv / .txt)", ".csv,.txt"),
+            ("appointments_csv", "Appointments CSV", False, "Optional supplemental appointments (.csv / .txt)", ".csv,.txt"),
+            ("address_book_csv", "Address Book CSV", False, "Optional referral / address book (.csv / .txt)", ".csv,.txt"),
+        ]
+
+    uploaded_by_role: dict[str, list[str]] = {}
+    for f in files:
+        if f.get("scan_status") != "rejected":
+            uploaded_by_role.setdefault(f["file_role"], []).append(f["original_filename"])
+
+    kit: list[dict[str, Any]] = []
+    for role, label, required, hint, accept in specs:
+        matched = uploaded_by_role.get(role, [])
+        kit.append(
+            {
+                "role": role,
+                "label": label,
+                "required": required,
+                "hint": hint,
+                "accept": accept,
+                "uploaded": len(matched) > 0,
+                "uploaded_files": matched,
+            }
+        )
+
+    next_role = next((item["role"] for item in kit if item["required"] and not item["uploaded"]), None)
+    if next_role is None:
+        next_role = next((item["role"] for item in kit if not item["uploaded"]), None)
+    if next_role is None:
+        next_role = kit[0]["role"] if kit else "cds_zip"
+    return kit, next_role
+
+
+def _friendly_ui_error(status_code: int, detail: str) -> tuple[str, str]:
+    code = str(detail or "").strip()
+    if status_code == 403:
+        if code in {"clinical_role_required_for_phi", "clinician_role_required"}:
+            return (
+                "Clinician Role Required",
+                "This page contains decrypted patient health information or clinical sign-off controls restricted to authorized clinic clinicians.",
+            )
+        if code == "cross_clinic_access_denied":
+            return (
+                "Clinic Access Restricted",
+                "You do not have permission to view migration jobs belonging to another clinic.",
+            )
+        return (
+            "Access Restricted",
+            "Your account role does not have permission to access this page.",
+        )
+    if status_code == 404:
+        return (
+            "Not Found",
+            "The requested migration job or patient record could not be found.",
+        )
+    return ("Request Error", code or "Unable to complete your request.")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if request.url.path.startswith("/ui/"):
+        if exc.status_code == 401:
+            next_path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+            return RedirectResponse(
+                url=f"/ui/login?next={quote(next_path, safe='/?=&')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        if exc.status_code in {403, 404}:
+            user = _get_optional_user(request)
+            title, message = _friendly_ui_error(exc.status_code, str(exc.detail or ""))
+            back_url = None
+            parts = [p for p in request.url.path.split("/") if p]
+            if len(parts) >= 4 and parts[0] == "ui" and parts[1] == "jobs":
+                back_url = f"/ui/jobs/{parts[2]}"
+            return templates.TemplateResponse(
+                request=request,
+                name="error.html",
+                context={
+                    "status_code": exc.status_code,
+                    "error_title": title,
+                    "error_message": message,
+                    "back_url": back_url,
+                    "user": user,
+                    "csrf_token": user.csrf_token if user else "",
+                },
+                status_code=exc.status_code,
+            )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=exc.headers,
+    )
 
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -426,6 +647,7 @@ def api_get_job(job_id: UUID, user: AuthenticatedUser = Depends(get_current_user
         "mode": job["mode"],
         "status": job["status"],
         "enable_ai_suggestions": bool(job.get("enable_ai_suggestions", False)),
+        "cutover_requested": bool(job.get("cutover_requested", False)),
         "mapper_version": job["mapper_version"],
         "staged_data_hash": job["staged_data_hash"],
         "reconciliation": job["reconciliation_json"],
@@ -483,6 +705,14 @@ async def api_upload_file(
                 if not locked_job:
                     raise HTTPException(status_code=404, detail="job_not_found")
                 _enforce_job_uploadable(dict(locked_job))
+                validate_upload_before_store(
+                    conn,
+                    job_id=job_id,
+                    file_role=file_role,
+                    original_filename=file.filename or "upload.bin",
+                    file_path=tmp_path,
+                    sha256=digest,
+                )
                 rec = store_original_file_from_path(
                     conn,
                     job_id=job_id,
@@ -497,6 +727,12 @@ async def api_upload_file(
                     upload_method="multipart",
                 )
                 conn.commit()
+            except DuplicateUploadError as exc:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=str(exc),
+                ) from exc
             except PayloadTooLargeError as exc:
                 conn.rollback()
                 raise HTTPException(
@@ -505,7 +741,7 @@ async def api_upload_file(
                 ) from exc
             except SecurityScanError as exc:
                 conn.rollback()
-                raise HTTPException(status_code=400, detail=exc.reason_code) from exc
+                raise HTTPException(status_code=400, detail=str(exc) or exc.reason_code) from exc
             except ValueError as exc:
                 conn.rollback()
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -878,6 +1114,9 @@ def api_resolve_duplicate_patient(
                 user=user,
             )
             conn.commit()
+        except DuplicateAlreadyResolvedError as exc:
+            conn.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         except ValueError as exc:
             conn.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1045,6 +1284,7 @@ def api_cutover_signoff(
 @app.post("/api/jobs/{job_id}/cutover")
 def api_execute_cutover(
     job_id: UUID,
+    background: bool = False,
     user: AuthenticatedUser = Depends(require_roles("clinic_clinician", "northstar_operator")),
 ) -> dict[str, Any]:
     with staging_conn() as sconn:
@@ -1052,6 +1292,18 @@ def api_execute_cutover(
         if not job:
             raise HTTPException(status_code=404, detail="job_not_found")
         enforce_clinic_scope(user, job["clinic_id"])
+        if background:
+            try:
+                updated = request_cutover(sconn, job_id=job_id, actor_id=user.id, actor_role=user.role)
+                sconn.commit()
+            except (IllegalStateTransitionError, ValueError) as exc:
+                sconn.rollback()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "job_id": str(updated["id"]),
+                "status": updated["status"],
+                "cutover_requested": bool(updated.get("cutover_requested", True)),
+            }
         try:
             with enclave_conn_for_clinic(sconn, job["clinic_id"]) as econn:
                 result = execute_cutover(sconn, econn, job_id=job_id, actor_id=user.id, actor_role=user.role)
@@ -1221,6 +1473,27 @@ def api_certificate(job_id: UUID, user: AuthenticatedUser = Depends(get_current_
 # --- Clinician Validation & Migration Progress Web UI ---
 
 
+@app.get("/ui/login", response_class=HTMLResponse)
+def ui_login(request: Request, next: str | None = Query(default=None)):
+    user = _get_optional_user(request)
+    safe_next = next if (next and next.startswith("/") and not next.startswith("//")) else "/"
+    if user:
+        return RedirectResponse(url=safe_next, status_code=status.HTTP_303_SEE_OTHER)
+    return templates.TemplateResponse(
+        request=request,
+        name="dashboard.html",
+        context={
+            "adapters": list(ADAPTERS.values()),
+            "version": __version__,
+            "user": None,
+            "csrf_token": "",
+            "clinics": [],
+            "jobs": [],
+            "next_url": safe_next,
+        },
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 def ui_dashboard(request: Request) -> HTMLResponse:
     user = _get_optional_user(request)
@@ -1266,6 +1539,8 @@ def ui_job_detail(
     warning_page_size: int = Query(default=50, ge=1, le=200),
     warning_severity: str | None = Query(default=None),
     warning_category: str | None = Query(default=None),
+    patient_page: int = Query(default=1, ge=1),
+    patient_page_size: int = Query(default=25, ge=1, le=200),
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> HTMLResponse:
     valid_severities = {"blocking", "warning", "info"}
@@ -1282,8 +1557,8 @@ def ui_job_detail(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT p.id, p.source_patient_key, p.parse_status, p.dedup_status, p.risk_score,
-                       p.risk_reasons, p.sample_selected, p.sample_reviewed, p.archive_source, p.error_code,
+                SELECT p.id, p.source_patient_key, p.parse_status, p.dedup_status, p.duplicate_resolution,
+                       p.risk_score, p.risk_reasons, p.sample_selected, p.sample_reviewed, p.archive_source, p.error_code,
                        EXISTS (
                            SELECT 1 FROM public.migration_records r
                            WHERE r.job_id = p.job_id AND r.patient_staging_id = p.id
@@ -1303,16 +1578,29 @@ def ui_job_detail(
                        ) AS has_unresolved_duplicate
                 FROM public.migration_patients p
                 WHERE p.job_id = %s
-                ORDER BY p.sample_selected DESC, p.risk_score DESC, p.source_patient_key ASC
+                ORDER BY
+                    EXISTS (
+                        SELECT 1 FROM public.migration_warnings w
+                        WHERE w.job_id = p.job_id
+                          AND w.patient_staging_id = p.id
+                          AND (
+                              w.warning_code LIKE 'intra_job_duplicate%%'
+                              OR w.warning_code IN ('patient_hin_dob_conflict', 'patient_probable_duplicate')
+                          )
+                          AND w.resolved = false
+                    ) DESC,
+                    p.sample_selected DESC,
+                    p.risk_score DESC,
+                    p.source_patient_key ASC
                 """,
                 (str(job_id),),
             )
-            patients = [dict(r) for r in cur.fetchall()]
+            all_patients = [dict(r) for r in cur.fetchall()]
             cur.execute(
-                "SELECT id, file_role, original_filename, size_bytes, scan_status FROM public.migration_files WHERE job_id = %s ORDER BY created_at",
+                "SELECT id, file_role, original_filename, size_bytes, scan_status, scan_reason_code FROM public.migration_files WHERE job_id = %s ORDER BY created_at",
                 (str(job_id),),
             )
-            files = cur.fetchall()
+            files = [dict(r) for r in cur.fetchall()]
 
             # Distinct warning categories for filter dropdown
             cur.execute(
@@ -1367,9 +1655,17 @@ def ui_job_detail(
             # Never instantiate or decrypt staging PHI for non-clinical roles (and skip on wiped/empty jobs).
             encryptor: FieldEncryptor | None = None
             if allow_phi and (warning_rows or suggestion_rows):
-                encryptor = FieldEncryptor.for_staging_clinic_id(
-                    conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True, read_only=True
-                )
+                try:
+                    encryptor = FieldEncryptor.for_staging_clinic_id(
+                        conn, job["clinic_id"], job_id=job_id, allow_legacy_fallback=True, read_only=True
+                    )
+                except Exception as exc:
+                    log_safe_event(
+                        "staging_encryptor_init_failed",
+                        job_id=str(job_id),
+                        error_type=type(exc).__name__,
+                    )
+                    encryptor = None
 
             warnings = [
                 {
@@ -1379,34 +1675,57 @@ def ui_job_detail(
                     "severity": w["severity"],
                     "source_path": w["source_path"],
                     "raw_text": (
-                        encryptor.decrypt_str(w["encrypted_raw_text"])
+                        _safe_decrypt_warning_text(
+                            encryptor,
+                            w["encrypted_raw_text"],
+                            job_id=job_id,
+                            warning_id=w["id"],
+                        )
                         if (allow_phi and encryptor is not None)
-                        else REDACTED_PHI_PLACEHOLDER
+                        else (
+                            UNREADABLE_WARNING_PLACEHOLDER
+                            if allow_phi
+                            else REDACTED_PHI_PLACEHOLDER
+                        )
                     ),
                     "resolved": w["resolved"],
                     "requires_duplicate_resolution": is_duplicate_patient_warning_code(w["warning_code"]),
                 }
                 for w in warning_rows
             ]
-            ai_suggestions = [
-                {
-                    "id": str(s["id"]),
-                    "suggestion_type": s["suggestion_type"],
-                    "payload": (
-                        encryptor.decrypt_json(s["encrypted_suggestion_json"])
-                        if (allow_phi and encryptor is not None)
+            ai_suggestions = []
+            for s in suggestion_rows:
+                dec_payload = (
+                    _safe_decrypt_suggestion_json(
+                        encryptor,
+                        s["encrypted_suggestion_json"],
+                        job_id=job_id,
+                        suggestion_id=s["id"],
+                    )
+                    if (allow_phi and encryptor is not None)
+                    else (
+                        {"error": "Unreadable encrypted suggestion"}
+                        if allow_phi
                         else REDACTED_PHI_PLACEHOLDER
-                    ),
-                    "source_page": s["source_page"],
-                    "confidence": float(s["confidence"]),
-                    "status": s["status"],
-                }
-                for s in suggestion_rows
-            ]
+                    )
+                )
+                ai_suggestions.append(
+                    {
+                        "id": str(s["id"]),
+                        "suggestion_type": s["suggestion_type"],
+                        "payload": dec_payload,
+                        "fields": _format_ai_suggestion_fields(dec_payload),
+                        "source_page": s["source_page"],
+                        "confidence": float(s["confidence"]) if s["confidence"] is not None else 0.0,
+                        "confidence_display": _format_confidence_display(s["confidence"]),
+                        "status": s["status"],
+                    }
+                )
 
             cur.execute(
                 """
-                SELECT id, status, key_purged, key_purge_verified, key_purge_error, requested_at, confirmed_at
+                SELECT id, status, key_purged, key_purge_verified, key_purge_error,
+                       backup_retention_expired, blobs_deleted, rows_deleted, requested_at, confirmed_at
                 FROM public.migration_destruction_records
                 WHERE job_id = %s
                 ORDER BY requested_at DESC
@@ -1416,6 +1735,12 @@ def ui_job_detail(
             )
             dest_row = cur.fetchone()
             destruction_record = dict(dest_row) if dest_row else None
+
+            cur.execute(
+                "SELECT count(*) AS cnt FROM public.migration_records WHERE job_id = %s",
+                (str(job_id),),
+            )
+            staged_records_remaining = int(cur.fetchone()["cnt"])
 
         # Audit every decrypted PHI view by authorized clinical staff (strictly PHI-free audit details).
         if allow_phi and (warning_rows or suggestion_rows):
@@ -1456,14 +1781,24 @@ def ui_job_detail(
             else 0
         )
 
-    active_samples = [p for p in patients if p["sample_selected"] and p["parse_status"] == "parsed" and not p["is_skipped"]]
+    active_samples = [p for p in all_patients if p["sample_selected"] and p["parse_status"] == "parsed" and not p["is_skipped"]]
     samples_total = len(active_samples)
     samples_reviewed = sum(1 for p in active_samples if p["sample_reviewed"])
 
-    def _warning_page_url(page_num: int) -> str:
+    patients_total = len(all_patients)
+    patients_total_pages = max(1, math.ceil(patients_total / patient_page_size))
+    effective_patient_page = min(patient_page, patients_total_pages)
+    p_start = (effective_patient_page - 1) * patient_page_size
+    patients = all_patients[p_start : p_start + patient_page_size]
+
+    upload_kit, next_upload_role = _get_upload_kit(job["adapter_name"], job["mode"], files)
+
+    def _job_page_url(*, w_page: int, p_page: int) -> str:
         params: dict[str, Any] = {
-            "warning_page": page_num,
+            "warning_page": w_page,
             "warning_page_size": warning_page_size,
+            "patient_page": p_page,
+            "patient_page_size": patient_page_size,
         }
         if sev_filter:
             params["warning_severity"] = sev_filter
@@ -1477,7 +1812,15 @@ def ui_job_detail(
         context={
             "job": job,
             "patients": patients,
+            "patients_total": patients_total,
+            "patient_page": effective_patient_page,
+            "patient_page_size": patient_page_size,
+            "patients_total_pages": patients_total_pages,
+            "patient_prev_url": _job_page_url(w_page=effective_page, p_page=effective_patient_page - 1) if effective_patient_page > 1 else None,
+            "patient_next_url": _job_page_url(w_page=effective_page, p_page=effective_patient_page + 1) if effective_patient_page < patients_total_pages else None,
             "files": files,
+            "upload_kit": upload_kit,
+            "next_upload_role": next_upload_role,
             "warnings": warnings,
             "warnings_total": warnings_total,
             "warning_page": effective_page,
@@ -1486,13 +1829,14 @@ def ui_job_detail(
             "warning_severity": sev_filter or "",
             "warning_category": cat_filter or "",
             "warning_categories": warning_categories,
-            "warning_prev_url": _warning_page_url(effective_page - 1) if effective_page > 1 else None,
-            "warning_next_url": _warning_page_url(effective_page + 1) if effective_page < warnings_total_pages else None,
+            "warning_prev_url": _job_page_url(w_page=effective_page - 1, p_page=effective_patient_page) if effective_page > 1 else None,
+            "warning_next_url": _job_page_url(w_page=effective_page + 1, p_page=effective_patient_page) if effective_page < warnings_total_pages else None,
             "samples_total": samples_total,
             "samples_reviewed": samples_reviewed,
             "ai_suggestions": ai_suggestions,
             "quarantined_dicom_count": quarantined_dicom_count,
             "destruction_record": destruction_record,
+            "staged_records_remaining": staged_records_remaining,
             "can_view_phi": allow_phi,
             "user": user,
             "csrf_token": user.csrf_token or "",
@@ -1557,6 +1901,7 @@ def ui_sample_chart_comparison(
                         "table": r["target_table"],
                         "key": r["source_record_key"],
                         "row": row_obj,
+                        "fields": _format_fhir_row_fields(row_obj),
                     }
                 )
             cur.execute(
@@ -1574,7 +1919,12 @@ def ui_sample_chart_comparison(
                     "code": w["warning_code"],
                     "severity": w["severity"],
                     "source_path": w["source_path"],
-                    "raw_text": encryptor.decrypt_str(w["encrypted_raw_text"]),
+                    "raw_text": _safe_decrypt_warning_text(
+                        encryptor,
+                        w["encrypted_raw_text"],
+                        job_id=job_id,
+                        warning_id=w["id"],
+                    ),
                     "resolved": w["resolved"],
                     "requires_duplicate_resolution": is_duplicate_patient_warning_code(w["warning_code"]),
                 }

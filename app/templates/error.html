@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{{ error_title }} — Northstar Medical Migration{% endblock %}
+{% block content %}
+<div class="card" style="max-width: 600px; margin: 24px auto;">
+  <span class="eyebrow">HTTP {{ status_code }}</span>
+  <h2>{{ error_title }}</h2>
+  <p style="margin-top: 0;">{{ error_message }}</p>
+  <div class="row-actions" style="margin-top: 18px;">
+    {% if back_url %}
+      <a class="btn btn-primary" href="{{ back_url }}">&larr; Back</a>
+    {% endif %}
+    <a class="btn btn-secondary" href="/">Return to Dashboard</a>
+  </div>
+</div>
+{% endblock %}

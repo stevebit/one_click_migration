@@ -43,6 +43,26 @@ ALLOWED_FILE_ROLES = frozenset(
         "other",
     }
 )
+ROLE_ALLOWED_EXTENSIONS: dict[str, set[str]] = {
+    "cds_zip": {".zip"},
+    "bulk_pdf_zip": {".zip"},
+    "chr_json_zip": {".zip"},
+    "patient_list_csv": {".csv", ".txt"},
+    "appointments_csv": {".csv", ".txt"},
+    "address_book_csv": {".csv", ".txt"},
+    "chart_pdf": {".pdf"},
+    "other": set(ALLOWED_EXTENSIONS),
+}
+ROLE_DISPLAY_NAMES: dict[str, str] = {
+    "cds_zip": "CDS 5.1/5.2 XML ZIP",
+    "bulk_pdf_zip": "Bulk PDF Charts ZIP",
+    "chr_json_zip": "TELUS CHR JSON ZIP",
+    "patient_list_csv": "Patient List (.csv / .txt)",
+    "appointments_csv": "Appointments (.csv / .txt)",
+    "address_book_csv": "Address Book (.csv / .txt)",
+    "chart_pdf": "Chart PDF (.pdf)",
+    "other": "Other File",
+}
 UPLOADABLE_JOB_STATUSES = frozenset({"uploaded"})
 MIN_SAS_TTL_MINUTES = 1
 MAX_SAS_TTL_MINUTES = 60
@@ -72,11 +92,75 @@ class UploadSessionScopeError(PermissionError):
     """Raised when an upload session does not belong to the requested job or clinic."""
 
 
+class DuplicateUploadError(ValueError):
+    """Raised when an identical file (same SHA-256) is uploaded more than once for a job."""
+
+
 def validate_file_role(file_role: str) -> str:
     """Strictly allowlist upload file_role values before any blob path is constructed."""
     if not isinstance(file_role, str) or file_role not in ALLOWED_FILE_ROLES:
         raise SecurityScanError("invalid_file_role", f"Disallowed file_role: {file_role!r}")
     return file_role
+
+
+def validate_upload_before_store(
+    conn: psycopg.Connection,
+    *,
+    job_id: UUID | str,
+    file_role: str,
+    original_filename: str,
+    file_path: Path,
+    sha256: str,
+) -> None:
+    """Immediate upload-time validation: extension allowlist, role match, ZIP structure, and duplicate check."""
+    validate_file_role(file_role)
+    safe_name = sanitize_blob_filename(original_filename)
+    ext = Path(safe_name).suffix.lower()
+
+    if ext not in ALLOWED_EXTENSIONS:
+        allowed_list = ", ".join(sorted(ALLOWED_EXTENSIONS))
+        raise SecurityScanError(
+            "disallowed_file_extension",
+            f"'{safe_name}' has a disallowed file extension ({ext or 'none'}). Allowed extensions: {allowed_list}.",
+        )
+
+    role_exts = ROLE_ALLOWED_EXTENSIONS.get(file_role, ALLOWED_EXTENSIONS)
+    if ext not in role_exts:
+        expected_str = ", ".join(sorted(role_exts))
+        role_label = ROLE_DISPLAY_NAMES.get(file_role, file_role)
+        raise SecurityScanError(
+            "wrong_file_extension_for_role",
+            f"'{safe_name}' cannot be uploaded as {role_label} — expected a {expected_str} file.",
+        )
+
+    if ext == ".zip" or file_role in {"cds_zip", "bulk_pdf_zip", "chr_json_zip"}:
+        try:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                zf.infolist()
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise SecurityScanError(
+                "invalid_zip_archive",
+                f"'{safe_name}' is not a valid ZIP archive (invalid file header or corrupt ZIP structure).",
+            ) from exc
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, file_role, original_filename
+            FROM public.migration_files
+            WHERE job_id = %s
+              AND scan_status != 'rejected'
+              AND sha256 = %s
+            LIMIT 1
+            """,
+            (str(job_id), sha256),
+        )
+        existing = cur.fetchone()
+    if existing:
+        existing_role = ROLE_DISPLAY_NAMES.get(existing["file_role"], existing["file_role"])
+        raise DuplicateUploadError(
+            f"'{safe_name}' was already uploaded for this job as {existing_role} (duplicate file)."
+        )
 
 
 def validate_sas_ttl_minutes(ttl_minutes: int) -> int:

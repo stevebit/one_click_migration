@@ -420,7 +420,14 @@ def execute_cutover(
         mode = "delta" if job["mode"] == "delta" else "initial"
 
         if job["status"] == "approved":
-            transition_job(staging_c, job_id=job_id, to_status="cutting_over", actor_id=actor_id, actor_role=actor_role)
+            transition_job(
+                staging_c,
+                job_id=job_id,
+                to_status="cutting_over",
+                actor_id=actor_id,
+                actor_role=actor_role,
+                extra_updates={"cutover_requested": False},
+            )
             staging_c.commit()
 
         # Bind clinic identity on target enclave DB so no other clinic can ever write to this enclave
@@ -1208,7 +1215,14 @@ def rollback_batch(
                 (target_batch_id,),
             )
 
-        transition_job(staging_c, job_id=job_id, to_status="rolled_back", actor_id=actor_id, actor_role=actor_role)
+        transition_job(
+            staging_c,
+            job_id=job_id,
+            to_status="rolled_back",
+            actor_id=actor_id,
+            actor_role=actor_role,
+            extra_updates={"cutover_requested": False},
+        )
         write_enclave_audit(
             enclave_c,
             event_type="migration_rollback",

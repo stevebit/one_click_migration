@@ -31,6 +31,10 @@ DUPLICATE_PATIENT_WARNING_EXACT_CODES = frozenset(
 )
 
 
+class DuplicateAlreadyResolvedError(ValueError):
+    """Raised when a duplicate decision has already been recorded for a patient."""
+
+
 def is_duplicate_patient_warning_code(warning_code: str | None) -> bool:
     """Return True if a warning represents a duplicate-patient conflict requiring explicit duplicate resolution."""
     code = (warning_code or "").strip().lower()
@@ -250,6 +254,19 @@ def resolve_duplicate_patient(
         pat = cur.fetchone()
         if not pat:
             raise ValueError("patient_not_found")
+        if pat.get("duplicate_resolution"):
+            raise DuplicateAlreadyResolvedError(
+                f"duplicate_already_resolved:{pat['duplicate_resolution']}"
+            )
+
+        cur.execute(
+            """
+            UPDATE public.migration_patients
+            SET duplicate_resolution = %s
+            WHERE id = %s AND job_id = %s
+            """,
+            (action, str(patient_staging_id), str(job_id)),
+        )
 
         if action == "skip_duplicate":
             cur.execute(
@@ -583,6 +600,20 @@ def record_cutover_signoff(
         )
         if cur.fetchone()["cnt"] > 0:
             raise ValueError("unreviewed_sample_charts")
+
+    ack_cleaned = [str(x).strip() for x in (acknowledged_scope_limits or []) if str(x).strip()]
+    if not ack_cleaned:
+        raise ValueError("scope_acknowledgements_required")
+    required_gaps = [
+        str(g).strip()
+        for g in ((job.get("reconciliation_json") or {}).get("scope_gaps") or [])
+        if str(g).strip()
+    ]
+    if required_gaps:
+        ack_set = set(ack_cleaned)
+        missing_gaps = [g for g in required_gaps if g not in ack_set]
+        if missing_gaps:
+            raise ValueError("missing_required_scope_acknowledgements")
 
     current_hash = compute_staged_data_hash(conn, job_id)
     sample_ids = (job.get("reconciliation_json") or {}).get("sample_patient_ids", [])

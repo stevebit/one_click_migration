@@ -28,7 +28,7 @@ from fastapi.testclient import TestClient
 from app.core.auth import AuthenticatedUser, create_clinic_and_user, hash_password
 from app.core.cutover_writer import execute_cutover
 from app.core.encryption import ENC_PREFIX, FieldEncryptor
-from app.core.jobs import create_job
+from app.core.jobs import create_job, get_job
 from app.core.pipeline import run_dry_run_pipeline
 from app.core.secrets import (
     LocalEnvSecretProvider,
@@ -357,13 +357,15 @@ def test_item7_alembic_0004_upgrade_and_downgrade_are_clean(clean_databases):
         assert "0003_staging_key_separation" in cur.stdout
         assert not (new_cols & _destruction_columns())
 
-        up = _alembic("upgrade", "head")
+        up = _alembic("upgrade", "0004_per_job_staging_key_purge_verification")
         assert up.returncode == 0, up.stderr
         cur = _alembic("current")
         assert "0004_per_job_staging_key_purge_verification" in cur.stdout
         assert new_cols <= _destruction_columns()
 
-        # Idempotent re-run of upgrade stays clean.
+        # Upgrading to head (0006) stays clean and idempotent.
+        assert _alembic("upgrade", "head").returncode == 0
+        assert "0006_duplicate_resolution_lock" in _alembic("current").stdout
         assert _alembic("upgrade", "head").returncode == 0
     finally:
         _alembic("upgrade", "head")
@@ -404,7 +406,8 @@ def test_item8_sin_encrypted_at_rest_in_staging_and_enclave_and_round_trips(clea
             cur.execute("UPDATE public.migration_patients SET sample_reviewed = true WHERE job_id = %s", (job_id,))
             cur.execute("UPDATE public.migration_warnings SET resolved = true WHERE job_id = %s", (job_id,))
         sconn.commit()
-        record_cutover_signoff(sconn, job_id=job_id, user=clin, acknowledged_scope_limits=[])
+        scope_gaps = (get_job(sconn, job_id)["reconciliation_json"] or {}).get("scope_gaps") or []
+        record_cutover_signoff(sconn, job_id=job_id, user=clin, acknowledged_scope_limits=scope_gaps)
         sconn.commit()
         execute_cutover(sconn, econn, job_id=job_id, actor_id=clin.id, actor_role=clin.role)
         sconn.commit()
