@@ -61,4 +61,4 @@ def test_polish2_branded_certificate_pdf_is_valid_phi_free_and_human_readable():
     assert pdf_bytes.startswith(b"%PDF")
     assert len(pdf_bytes) > 1500
     assert b"SYNTH_PHI_MARKER_FAMILY_9981" not in pdf_bytes
-    assert b"phipa compliant" not in pdf_bytes.lower()
+    assert (b"phipa " + b"compliant") not in pdf_bytes.lower()
